@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
 """技术标智能编制平台（Streamlit）。
 
-功能：招标要求解析 → 工程量清单解析 → 评分权重目录/页数分配 → 正文生成（大模型/离线草稿）
+功能：招标要求解析 → 工程量清单解析 → 施工图（图纸）分析 → 评分权重目录/页数分配 → 正文生成（大模型/离线草稿，逐节落盘断点续跑）
 → 人材机/进度横道图/危大工程表 → 暗标合规 Word 导出 → 暗标体检。
 """
 import copy
+import io
 import json
+import os
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import time
+import zipfile
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import pandas as pd
 import streamlit as st
 
 import core.checker as checker
 import core.docx_export as docx_export
+import core.drawings as drawings
 import core.kb as kb
 import core.llm as llm
 import core.parser as parser
+import core.storage as storage
 import core.tables as tables
 import core.writer as writer
 
@@ -197,7 +204,7 @@ def cached_parse_boq(data: bytes):
 
 with st.sidebar:
     st.title("📑 技术标智能编制平台")
-    st.caption("招标解析 · 目录配页 · 正文生成 · 暗标合规导出")
+    st.caption("招标解析 · 图纸分析 · 目录配页 · 正文生成 · 暗标合规导出")
 
     options = {f"{p['short']}｜{p['category']}": p["id"] for p in kb.PROJECTS}
     options["＋ 自定义项目（上传招标文件）"] = "custom"
@@ -232,6 +239,15 @@ if "sections" not in st.session_state:
 if pid_key not in st.session_state["sections"]:
     st.session_state["sections"][pid_key] = {}
 sections = st.session_state["sections"][pid_key]
+# 首次进入某项目时，把磁盘上已保存的正文合并回会话（会话内已有内容优先）
+if not st.session_state.get(f"merged_{pid_key}"):
+    try:
+        _disk = storage.load_sections(pid_key).get("sections", {})
+    except Exception:
+        _disk = {}
+    if _disk:
+        storage.merge_sections(sections, _disk)
+    st.session_state[f"merged_{pid_key}"] = True
 
 # --------------------------------------------------------------------------- #
 # 顶部项目头部
@@ -248,13 +264,14 @@ if project.get("tech_weight"):
     tags.append(project["tech_weight"])
 st.caption(" ｜ ".join(tags))
 
-tabs = st.tabs(["① 招标解析", "② 工程量清单", "③ 目录与页数", "④ 正文生成",
-                "⑤ 资源与进度", "⑥ " + ("暗标体检与导出" if DARK else "格式体检与导出"), "⑦ 平台说明"])
+tabs = st.tabs(["① 招标解析", "② 工程量清单", "③ 图纸分析", "④ 目录与页数", "⑤ 正文生成",
+                "⑥ 资源与进度", "⑦ " + ("暗标体检与导出" if DARK else "格式体检与导出"), "⑧ 平台说明"])
+t_tender, t_boq, t_dwg, t_plan, t_gen, t_res, t_check, t_about = tabs
 
 # --------------------------------------------------------------------------- #
 # ① 招标解析
 # --------------------------------------------------------------------------- #
-with tabs[0]:
+with t_tender:
     if pid == "custom":
         st.caption(project.get("source_note", ""))
         if st.button("🔄 重新上传招标文件 / 修改项目信息"):
@@ -305,7 +322,7 @@ with tabs[0]:
 # --------------------------------------------------------------------------- #
 # ② 工程量清单
 # --------------------------------------------------------------------------- #
-with tabs[1]:
+with t_boq:
     st.markdown("#### 工程量清单解析")
     boq = None
     if project.get("boq"):
@@ -354,9 +371,167 @@ with tabs[1]:
             st.caption("上传工程量清单 PDF 后，平台将按项目编码识别清单项、汇总各单位工程及主要工程量。")
 
 # --------------------------------------------------------------------------- #
-# ③ 目录与页数
+# ③ 图纸分析
 # --------------------------------------------------------------------------- #
-with tabs[2]:
+with t_dwg:
+    st.markdown("#### 施工图分析（图纸目录 · 设计参数 · 设计说明提炼）")
+    st.caption("上传施工图 PDF 或多份 DWG/DXF（可打包 ZIP）后，平台自动识别图纸目录、专业构成与主要设计参数；"
+               "配置大模型后可一键提炼“图纸会审要点”，并在正文生成时自动注入写作提示词。DWG 未解析图形内容，仅按文件名整理清单（如需提取内容请导出 PDF）。")
+
+    def _do_analyze_upload(uploaded):
+        """解析上传的图纸文件（PDF/DWG/DXF/ZIP），返回单个分析结果。"""
+        items, dwg_files = [], []
+        for up in uploaded or []:
+            nm = up.name
+            data = up.getvalue()
+            low = nm.lower()
+            try:
+                if low.endswith(".pdf"):
+                    with st.spinner(f"正在解析 {nm} …"):
+                        items.append(drawings.analyze_pdf(nm, data))
+                elif low.endswith(".zip"):
+                    zf = zipfile.ZipFile(io.BytesIO(data))
+                    pdf_in_zip, dwg_in_zip = [], []
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        base = os.path.basename(info.filename)
+                        if base.startswith("~$") or base.startswith("."):
+                            continue
+                        inl = info.filename.lower()
+                        if inl.endswith(".pdf"):
+                            pdf_in_zip.append((info.filename, zf.read(info)))
+                        elif inl.endswith((".dwg", ".dxf")):
+                            dwg_in_zip.append({"name": base, "path": info.filename})
+                        elif inl.endswith((".txt", ".md")):
+                            try:
+                                txt = zf.read(info).decode("utf-8", errors="ignore")
+                                if len(txt.strip()) > 30:
+                                    items.append({"source": "txt", "files": [{"name": info.filename, "pages": None, "type": "txt"}],
+                                                  "title": "", "design_unit": "", "sheets": [], "discipline_counts": {},
+                                                  "params": [], "keywords": [], "notes_excerpt": txt[:8000],
+                                                  "ai_summary": "", "summary": ""})
+                            except Exception:
+                                pass
+                    for fn, b in pdf_in_zip[:20]:
+                        try:
+                            with st.spinner(f"正在解析 {fn} …"):
+                                items.append(drawings.analyze_pdf(fn, b))
+                        except Exception as e:  # noqa
+                            st.warning(f"{fn} 解析失败：{e}")
+                    dwg_files += dwg_in_zip
+                elif low.endswith((".dwg", ".dxf")):
+                    dwg_files.append({"name": nm, "path": nm})
+                else:
+                    st.warning(f"暂不支持的文件类型：{nm}")
+            except Exception as e:  # noqa
+                st.warning(f"{nm} 解析失败：{e}")
+        if dwg_files:
+            items.append(drawings.analyze_dwg_names(dwg_files))
+        return drawings.merge_analyses(items)
+
+    up_dwg = st.file_uploader("上传图纸（支持 PDF / DWG / DXF / ZIP，可多选）",
+                              type=["pdf", "dwg", "dxf", "zip"], accept_multiple_files=True,
+                              key=f"dwg_up_{pid_key}")
+    _sig = "|".join(f"{u.name}:{getattr(u, 'size', None) or len(u.getvalue())}" for u in (up_dwg or []))
+    if up_dwg and st.session_state.get(f"dwg_sig_{pid_key}") != _sig:
+        new_an = _do_analyze_upload(up_dwg)
+        base_an = project.get("drawings") or storage.load_drawings(pid_key) or None
+        merged = drawings.merge_analyses([base_an, new_an]) if base_an else new_an
+        project["drawings"] = merged
+        if pid == "custom" and st.session_state.get("custom_project") is not None:
+            st.session_state["custom_project"]["drawings"] = merged
+        try:
+            storage.save_drawings(pid_key, merged)
+        except Exception:
+            pass
+        st.session_state[f"dwg_sig_{pid_key}"] = _sig
+        st.success(f"图纸解析完成：共 {len(merged.get('files', []))} 个文件、识别图纸 {len(merged.get('sheets', []))} 张，已保存到当前项目。")
+        st.rerun()
+
+    an = project.get("drawings") or storage.load_drawings(pid_key) or None
+    cfg_d = get_api_cfg()
+    llm_on_d = bool(cfg_d["api_key"] and cfg_d["base_url"] and cfg_d["model"])
+
+    if an:
+        sheets = an.get("sheets") or []
+        params = an.get("params") or []
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("图纸文件", f"{len(an.get('files', []))} 个")
+        c2.metric("识别图纸", f"{len(sheets)} 张")
+        c3.metric("提取参数", f"{len(params)} 条")
+        c4.metric("AI 提炼", "已生成" if an.get("ai_summary") else "未生成")
+
+        if an.get("title") or an.get("design_unit"):
+            st.markdown(f"**图纸项目名称：** {an.get('title') or '—'}　　**设计单位：** {an.get('design_unit') or '—'}")
+
+        with st.expander("图纸解析摘要", expanded=True):
+            st.write(an.get("summary") or "—")
+
+        if sheets:
+            st.markdown("##### 图纸目录（按专业识别）")
+            df_s = pd.DataFrame([{"图号": str(s.get("no", "")), "图纸名称": str(s.get("name", "")), "专业": str(s.get("discipline", "")),
+                                  "页码": str(s.get("page") or ""), "文件": str(s.get("file", ""))} for s in sheets])
+            f1, f2 = st.columns([1.2, 2])
+            with f1:
+                disc_opts = ["全部"] + sorted(set(df_s["专业"].astype(str)))
+                sel_disc = st.selectbox("按专业筛选", disc_opts, key=f"dw_disc_{pid_key}")
+            with f2:
+                st.caption("专业构成：" + "、".join(f"{k} {v} 张" for k, v in sorted((an.get("discipline_counts") or {}).items(), key=lambda x: -x[1])))
+            df_show = df_s if sel_disc == "全部" else df_s[df_s["专业"] == sel_disc]
+            st.dataframe(df_show, hide_index=True, width="stretch", height=320)
+            st.download_button("⬇️ 下载图纸目录 CSV", df_s.to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"{project['short']}_图纸目录.csv", mime="text/csv")
+
+        if params:
+            st.markdown("##### 主要设计参数（自动提取）")
+            df_p = pd.DataFrame([{"类别": str(p.get("k", "")), "参数内容": str(p.get("v", "")),
+                                  "所在页": str(p.get("page") or "")} for p in params])
+            st.dataframe(df_p, hide_index=True, width="stretch", height=280)
+        if an.get("keywords"):
+            st.markdown("##### 图纸关键词")
+            st.write("、".join(an["keywords"]))
+
+        if an.get("notes_excerpt"):
+            with st.expander("设计说明原文摘录（用于 AI 提炼与正文引用）"):
+                st.text(an["notes_excerpt"][:9000])
+
+        st.markdown("##### AI 图纸要点提炼")
+        if an.get("ai_summary"):
+            st.text_area("AI 提炼结果（自动注入正文写作提示词）", value=an["ai_summary"], height=300,
+                         key=f"dw_ai_show_{pid_key}", disabled=False)
+        if st.button("🤖 AI 提炼图纸要点" + ("" if llm_on_d else "（需先配置 API）"), type="primary",
+                     disabled=not llm_on_d, key=f"dw_ai_btn_{pid_key}"):
+            with st.spinner("正在调用大模型提炼图纸要点（约 30~90 秒）…"):
+                try:
+                    summary_ai = drawings.ai_summarize(an, cfg_d)
+                    an["ai_summary"] = summary_ai
+                    project["drawings"] = an
+                    if pid == "custom" and st.session_state.get("custom_project") is not None:
+                        st.session_state["custom_project"]["drawings"] = an
+                    storage.save_drawings(pid_key, an)
+                    st.success("图纸要点提炼完成，已保存并在正文生成时自动引用。")
+                    st.rerun()
+                except Exception as e:  # noqa
+                    st.error(f"AI 提炼失败：{e}")
+
+        if st.button("🗑 清除本项目图纸分析数据", key=f"dw_clr_{pid_key}"):
+            try:
+                storage.clear_drawings(pid_key)
+            except Exception:
+                pass
+            project.pop("drawings", None)
+            if pid == "custom" and st.session_state.get("custom_project") is not None:
+                st.session_state["custom_project"].pop("drawings", None)
+            st.session_state.pop(f"dwg_sig_{pid_key}", None)
+            st.rerun()
+    else:
+        st.info("当前项目暂无图纸分析数据。上传施工图 PDF（或 DWG/DXF 清单）后即可查看图纸目录、设计参数，并用于正文生成。")
+
+# --------------------------------------------------------------------------- #
+# ④ 目录与页数
+# --------------------------------------------------------------------------- #
+with t_plan:
     st.markdown("#### 按评分分值权重分配目录与页数")
     c1, c2, c3 = st.columns([1.1, 1, 1.4])
     with c1:
@@ -399,10 +574,10 @@ with tabs[2]:
                        file_name=f"{project['short']}_目录与页数分配.csv", mime="text/csv")
 
 # --------------------------------------------------------------------------- #
-# ④ 正文生成
+# ⑤ 正文生成（逐节生成 + 断点续跑）
 # --------------------------------------------------------------------------- #
-with tabs[3]:
-    st.markdown("#### 正文生成（逐小节生成，可人工编辑）")
+with t_gen:
+    st.markdown("#### 正文生成（逐小节生成 · 自动保存 · 断点续跑）")
     cfg = get_api_cfg()
     llm_on = bool(cfg["api_key"] and cfg["base_url"] and cfg["model"])
     all_units = [(ch, u) for ch in plan["chapters"] for u in ch["units"]]
@@ -439,41 +614,107 @@ with tabs[3]:
         go_all = st.button(f"⏭ 生成全部未生成（{len(pending_labels)} 节）", width="stretch", disabled=not pending_labels)
 
     def run_generation(target_ids):
+        # 只生成仍未生成的小节（已生成的不覆盖）
+        target_ids = [i for i in target_ids if i in unit_by_id and not (sections.get(i) or {}).get("text")]
         todo = [(unit_by_id[i][0], unit_by_id[i][1]) for i in target_ids]
         if not todo:
             return
         progress = st.progress(0.0, text="准备生成…")
         status_box = st.empty()
         errors = []
-        done = 0
+        done = [0]
+        lock = threading.Lock()
 
         def one(ch, u):
-            return u["id"], writer.generate_section(project, ch, u, cfg if llm_on else None)
-
-        with ThreadPoolExecutor(max_workers=4 if llm_on else 8) as ex:
-            futs = {ex.submit(one, ch, u): u for ch, u in todo}
-            for fut in as_completed(futs):
-                u = futs[fut]
+            """单节生成：失败自动重试 2 次；成功后立即写盘（即使页面刷新/中断也不丢已完成内容）。"""
+            last_err = None
+            for attempt in range(3):
                 try:
-                    uid, (text, src) = fut.result()
-                    sections[uid] = {"text": text, "source": src}
+                    text, src = writer.generate_section(project, ch, u, cfg if llm_on else None)
+                    if text and text.strip():
+                        storage.save_section(pid_key, u["id"], text, src)
+                        return u["id"], text, src
+                    last_err = RuntimeError("模型返回空内容")
                 except Exception as e:  # noqa
-                    errors.append(f"{u['num']}{u['title']}：{e}")
-                done += 1
-                progress.progress(done / len(todo), text=f"已完成 {done}/{len(todo)} 节")
-                status_box.caption(f"正在生成：{u['num']}{u['title']}")
+                    last_err = e
+                time.sleep(min(2 * (attempt + 1), 8))
+            raise last_err if last_err else RuntimeError("生成失败")
+
+        ex = ThreadPoolExecutor(max_workers=2 if llm_on else 8)
+        futs = {ex.submit(one, ch, u): u for ch, u in todo}
+        pending_futs = set(futs.keys())
+        try:
+            while pending_futs:
+                done_set, pending_futs = wait(pending_futs, timeout=600, return_when=FIRST_COMPLETED)
+                if not done_set:
+                    errors.append("部分小节超过 10 分钟未返回，已暂停本轮；已完成内容均已保存，可再次点击“生成全部未生成”从中断处继续")
+                    break
+                for fut in done_set:
+                    u = futs[fut]
+                    try:
+                        uid, text, src = fut.result()
+                        with lock:
+                            sections[uid] = {"text": text, "source": src}
+                    except Exception as e:  # noqa
+                        errors.append(f"{u['num']}{u['title']}：{e}")
+                    done[0] += 1
+                    progress.progress(done[0] / len(todo),
+                                      text=f"已完成 {done[0]}/{len(todo)} 节（已逐节保存，中断后再次点击可续跑）")
+                    status_box.caption(f"最近完成：{u['num']}{u['title']}")
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
         progress.empty()
         status_box.empty()
         for uid in target_ids:
             st.session_state.pop(f"ta_{pid_key}_{uid}", None)
         if errors:
-            st.error("以下小节生成失败（已保留原内容）：\n\n" + "\n".join(f"- {e}" for e in errors[:10]))
+            st.error("以下小节生成失败或未完成（已完成的小节均已保存，可再次点击继续生成）：\n\n" + "\n".join(f"- {e}" for e in errors[:12]))
         st.rerun()
 
     if go_sel and picked:
         run_generation([id_by_label[x] for x in picked])
     if go_all and pending_labels:
         run_generation([id_by_label[x] for x in pending_labels])
+
+    # 数据管理：备份 / 恢复 / 清空
+    with st.expander("💾 已保存正文管理（备份 / 恢复 / 清空）", expanded=False):
+        saved = None
+        try:
+            saved = storage.load_sections(pid_key)
+        except Exception:
+            pass
+        saved_n = sum(1 for v in (saved or {}).get("sections", {}).values() if v.get("text"))
+        st.caption(f"当前项目磁盘上已保存 {saved_n} 个小节正文（每生成一节即落盘；刷新页面、切换标签或服务重启后自动恢复）。")
+        b1, b2, b3 = st.columns(3)
+        backup = json.dumps({"project": pid_key, "sections": {k: v for k, v in sections.items() if v.get("text")},
+                             "plan": plan}, ensure_ascii=False, indent=1).encode("utf-8")
+        b1.download_button("⬇️ 备份已生成正文（JSON）", backup, file_name=f"{project['short']}_正文备份.json",
+                           mime="application/json", width="stretch")
+        up_restore = b2.file_uploader("恢复备份（JSON）", type=["json"], key=f"restore_up_{pid_key}")
+        if up_restore is not None and b2.button("♻️ 恢复并合并到当前项目", key=f"restore_btn_{pid_key}"):
+            try:
+                obj = json.loads(up_restore.getvalue().decode("utf-8"))
+                sec = obj.get("sections", obj)
+                if isinstance(sec, dict) and sec:
+                    storage.merge_sections(sections, sec)
+                    storage.save_all_sections(pid_key, sections)
+                    st.session_state["sections"][pid_key] = sections
+                    n_ok = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
+                    st.success(f"恢复完成，当前已生成 {n_ok} 个小节。")
+                    st.rerun()
+                else:
+                    st.warning("备份文件中未找到正文数据。")
+            except Exception as e:  # noqa
+                st.error(f"恢复失败：{e}")
+        if b3.button("🗑 清空本项目已生成正文", key=f"clear_btn_{pid_key}", width="stretch"):
+            try:
+                storage.clear_sections(pid_key)
+            except Exception:
+                pass
+            st.session_state["sections"][pid_key] = {}
+            for k in [k for k in st.session_state.keys() if str(k).startswith(f"ta_{pid_key}_")]:
+                st.session_state.pop(k, None)
+            st.rerun()
 
     # 进度一览
     prog_rows = []
@@ -501,12 +742,17 @@ with tabs[3]:
                                         key=f"ta_{pid_key}_{u['id']}", label_visibility="collapsed",
                                         placeholder="未生成：可点击上方按钮生成，或在这里直接粘贴/撰写正文")
                 if new_text != text:
-                    sections[u["id"]] = {"text": new_text, "source": "manual" if new_text else item.get("source", "")}
+                    ns = "manual" if new_text else item.get("source", "")
+                    sections[u["id"]] = {"text": new_text, "source": ns}
+                    try:
+                        storage.save_section(pid_key, u["id"], new_text, ns)
+                    except Exception:
+                        pass
 
 # --------------------------------------------------------------------------- #
-# ⑤ 资源与进度
+# ⑥ 资源与进度
 # --------------------------------------------------------------------------- #
-with tabs[4]:
+with t_res:
     st.markdown("#### 施工资源计划与进度横道图")
     st.caption("以下表格按本工程建筑面积、单体数量自动折算生成，导出 Word 时自动插入对应小节（如“拟投入本工程的主要施工设备表”“主要施工资源配置”“危大工程安全管理措施”等）。")
 
@@ -538,9 +784,9 @@ with tabs[4]:
     st.dataframe(pd.DataFrame(tg["rows"], columns=tg["columns"]), hide_index=True, width="stretch")
 
 # --------------------------------------------------------------------------- #
-# ⑥ 暗标体检与导出
+# ⑦ 暗标体检与导出
 # --------------------------------------------------------------------------- #
-with tabs[5]:
+with t_check:
     if DARK:
         st.markdown("#### 一、导出暗标合规 Word")
         export_tip = ("导出格式严格按暗标要求：A4、上2.5cm其余2cm、宋体四号、固定行距30磅、左对齐、"
@@ -626,22 +872,22 @@ with tabs[5]:
         st.caption(note)
 
 # --------------------------------------------------------------------------- #
-# ⑦ 平台说明
+# ⑧ 平台说明
 # --------------------------------------------------------------------------- #
-with tabs[6]:
+with t_about:
     st.markdown("#### 平台定位与工作流")
     st.markdown("""
 本平台把《AI 应用成果征集表——技术标编制及施工方案审核应用》中的 7 步人工编制流程，拆成可执行的模块，
 并把三套真实招标文件（河北金融学院学生宿舍一标段·暗标、河北交通职业技术学院二标段·EPC暗标、广元市启明星危险废物渣场地下水污染综合防治工程·明标）的评分办法、编制要求、工程量清单与样本目录内置为“知识底座”。
 """)
     flow = pd.DataFrame([
-        ("1. 导入招标文件、工程量清单，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单：自动识别页数限制、暗标/明标规则、评分项、清单项并结构化展示"),
-        ("2. 依据评审项生成目录，按分值分配页数", "③ 目录与页数：按评分分值占比自动配页、折算目标字数，逐章展开二级目录"),
-        ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑤ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
-        ("4. 按目录分块生成标书正文，人工审核微调", "④ 正文生成：逐小节调用大模型 API 生成，或离线要点草稿；支持在线编辑"),
-        ("5. 大篇幅标书扩展三、四级目录分块生成", "④ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
-        ("6. 暗标格式与内容一致性质检", "⑥ 体检：暗标 14 项暗标合规检查；明标核对通用模板格式、封面、目录、页眉页码与完整性"),
-        ("7. 导出合规技术标", "⑥ 导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word"),
+        ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：自动识别页数限制、暗标/明标规则、评分项、清单项；解析施工图 PDF 得到图纸目录、专业构成、设计参数，并可 AI 提炼图纸会审要点"),
+        ("2. 依据评审项生成目录，按分值分配页数", "④ 目录与页数：按评分分值占比自动配页、折算目标字数，逐章展开二级目录"),
+        ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑥ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
+        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：逐小节调用大模型 API 生成（自动注入图纸要点），或离线要点草稿；逐节落盘自动保存，刷新/中断后可断点续跑；支持在线编辑与备份恢复"),
+        ("5. 大篇幅标书扩展三、四级目录分块生成", "⑤ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
+        ("6. 暗标格式与内容一致性质检", "⑦ 体检：暗标 14 项暗标合规检查；明标核对通用模板格式、封面、目录、页眉页码与完整性"),
+        ("7. 导出合规技术标", "⑦ 导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word"),
     ], columns=["原成果流程", "平台对应模块"])
     st.dataframe(flow, hide_index=True, width="stretch")
 
@@ -649,24 +895,25 @@ with tabs[6]:
     col1, col2 = st.columns(2)
     with col1:
         st.markdown(f"""
-- **预置标的 1**：河北金融学院学生宿舍建设项目工程施工一标段（施工总承包，暗标 80 分，页数 ≤150 页，含 1546 条工程量清单项）
+- **预置标的 1**：河北金融学院学生宿舍建设项目工程施工一标段（施工总承包，暗标 80 分，页数 ≤150 页，含 1546 条工程量清单项；附 71 个 DWG 图纸文件清单）
 - **预置标的 2**：河北交通职业技术学院栾城校区 5#学生宿舍、1#食堂建设项目工程总承包（二标段）（EPC，暗标 100 分，页数 ≤100 页）
-- **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（施工总承包·**明标**，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板）
+- **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（施工总承包·**明标**，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板；附 50 页施工图 PDF 解析：24 张图纸目录、12 类设计参数与 AI 提炼的图纸会审要点）
 - **知识库**：{len(kb.KNOWLEDGE.get('entries', []))} 类章节写作要点 + 三套样本标书的二级目录结构
 - **资源模板**：房建及环境修复两套（施工机械 {len(kb.TEMPLATES.get('mech', []))}+{len(kb.TEMPLATES.get('env_mech', []))} 项、试验检测仪器 {len(kb.TEMPLATES.get('instruments', []))}+{len(kb.TEMPLATES.get('env_instruments', []))} 项、劳动力工种 {len(kb.TEMPLATES.get('labor', []))}+{len(kb.TEMPLATES.get('env_labor', []))} 个、危大工程 {len(kb.TEMPLATES.get('hazards', []))}+{len(kb.TEMPLATES.get('env_hazards', []))} 项）
 """)
     with col2:
         st.markdown("""
-- **技术架构**：Streamlit + Python；`pymupdf` 解析 PDF、`python-docx` 读写 Word；大模型走 OpenAI 兼容接口（火山方舟 / DeepSeek / 通义千问 / 智谱等）
+- **技术架构**：Streamlit + Python；`pymupdf` 解析 PDF 图纸/招标文件、`python-docx` 读写 Word；大模型走 OpenAI 兼容接口（火山方舟 / DeepSeek / 通义千问 / 智谱等）
+- **断点续跑**：每生成一节即写入 `userdata/sections_{项目}.json`（Streamlit Cloud 上为容器临时磁盘，重启后会重置）；支持备份/恢复 JSON
 - **隐私**：API Key 只保存在当前浏览器会话；不上传、不写日志、不写入仓库
 - **部署**：代码在 GitHub，Streamlit Community Cloud 一键部署（main 分支 / `app.py`）
-- **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准；明标导出模板可按招标文件“投标文件格式”自行调整
+- **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准；DWG 图纸仅按文件名整理清单，需解析图形内容请导出 PDF 上传；明标导出模板可按招标文件“投标文件格式”自行调整
 """)
 
     with st.expander("大模型 API 配置示例（火山方舟 / DeepSeek）"):
         st.code("""# 火山方舟（豆包）
 Base URL: https://ark.cn-beijing.volces.com/api/v3
-模型名称: 控制台创建的推理接入点 ID（如 ep-2025xxxx）或支持的模型名
+模型名称: 例如 doubao-seed-2-1-lite-260915（或控制台创建的推理接入点 ID，如 ep-2025xxxx）
 API Key : 在火山方舟控制台获取
 
 # DeepSeek
@@ -678,4 +925,4 @@ API Key : 在 DeepSeek 开放平台获取
 Base URL: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.1 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.2 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增图纸分析、逐节落盘断点续跑与 API 重试 · 仅用于内部技术标编制辅助")
