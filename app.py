@@ -20,6 +20,7 @@ import streamlit as st
 import core.checker as checker
 import core.docx_export as docx_export
 import core.drawings as drawings
+import core.gh_backup as gh_backup
 import core.kb as kb
 import core.llm as llm
 import core.parser as parser
@@ -33,6 +34,7 @@ st.set_page_config(page_title="技术标智能编制平台", page_icon="📑", l
 # 基础工具
 # --------------------------------------------------------------------------- #
 STATUS_ICON = {"pass": "✅ 通过", "warn": "⚠️ 警告", "fail": "❌ 不通过"}
+_GH_LOCK = threading.Lock()
 
 
 def fmt_pages(x):
@@ -221,6 +223,31 @@ with st.sidebar:
                       help="仅保存在当前浏览器会话中，不会写入仓库或服务器。")
         st.slider("温度 temperature", 0.0, 1.0, 0.6, 0.05, key="temperature")
         st.caption("不配置 API Key 时，平台使用内置要点库生成“离线要点草稿”，目录、配页、表格、暗标导出与体检功能不受影响。")
+    with st.expander("☁️ 断点云备份（可选 · GitHub 私有仓库）", expanded=False):
+        st.caption("Streamlit 云端容器重启、休眠或重新部署会清空服务器上的断点文件。启用后：每生成 1 节自动上传 GitHub，重新打开页面自动恢复；不启用也不影响本地断点续跑。")
+        try:
+            _gh_sec = dict(st.secrets.get("github", {}))
+        except Exception:
+            _gh_sec = {}
+        if "gh_repo" not in st.session_state:
+            st.session_state["gh_repo"] = _gh_sec.get("repo", "")
+        if "gh_branch" not in st.session_state:
+            st.session_state["gh_branch"] = _gh_sec.get("branch", "main")
+        gh_on = st.checkbox("启用 GitHub 云端断点备份", key="gh_on")
+        gh_repo = st.text_input("备份仓库（owner/repo，必须为私有仓库）", key="gh_repo",
+                                placeholder="yourname/techbid-progress")
+        gh_branch = st.text_input("分支", key="gh_branch")
+        st.text_input("GitHub Token（仅存当前会话，不落盘）", type="password", key="gh_token",
+                      help="Fine-grained token：仅授予备份私有仓库的 Contents 读写权限")
+        _gh_token = (st.session_state.get("gh_token") or _gh_sec.get("token", "")).strip()
+        _gh_danger = (gh_repo.strip().lower().rstrip("/") == "david2178193464-bot/techbid-agent"
+                      and gh_branch.strip() in ("main", "master"))
+        if _gh_danger:
+            st.warning("不要备份到主站仓库 main 分支：推送会触发 Streamlit 重新部署并清空会话断点。请新建私有仓库（如 techbid-progress）。")
+        if gh_on and (not gh_repo.strip() or not _gh_token):
+            st.caption("已勾选启用，但还缺少仓库或 Token。")
+    gh_cfg = {"on": bool(gh_on and not _gh_danger), "repo": gh_repo.strip(),
+              "branch": (gh_branch.strip() or "main"), "token": _gh_token}
     st.divider()
     st.caption("数据来源：三套真实招标文件——河北金融学院学生宿舍一标段（施工总承包·暗标）、河北交通职业技术学院二标段（EPC·暗标）、广元市启明星危险废物渣场地下水污染综合防治工程（施工总承包·明标）的评分办法、编制要求与工程量清单。")
 
@@ -239,15 +266,34 @@ if "sections" not in st.session_state:
 if pid_key not in st.session_state["sections"]:
     st.session_state["sections"][pid_key] = {}
 sections = st.session_state["sections"][pid_key]
-# 首次进入某项目时，把磁盘上已保存的正文合并回会话（会话内已有内容优先）
-if not st.session_state.get(f"merged_{pid_key}"):
-    try:
-        _disk = storage.load_sections(pid_key).get("sections", {})
-    except Exception:
-        _disk = {}
+
+# 每次脚本运行都把磁盘断点合并回会话（会话内已有内容优先）：
+# 后台线程刚写完、断线重连、另一标签页生成的内容都能立刻看到，不会再出现“已生成计数归零→又从头生成全部”
+try:
+    _disk = storage.load_sections(pid_key).get("sections", {})
     if _disk:
         storage.merge_sections(sections, _disk)
-    st.session_state[f"merged_{pid_key}"] = True
+except Exception:
+    pass
+
+# 可选：GitHub 云端断点恢复（每个会话每个项目拉取一次）
+_gh_path = f"progress/sections_{pid_key}.json"
+_gh_sync_key = f"gh_synced_{pid_key}_{gh_cfg['repo']}_{gh_cfg['branch']}"
+if gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"] and not st.session_state.get(_gh_sync_key):
+    try:
+        _remote, _ = gh_backup.fetch_sections(gh_cfg, _gh_path)
+        _before = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
+        if _remote:
+            storage.merge_sections(sections, _remote)
+            storage.save_all_sections(pid_key, sections)
+        _after = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
+        st.session_state[_gh_sync_key] = True
+        st.session_state[f"gh_note_{pid_key}"] = (
+            f"已从 GitHub 云备份恢复 {_after - _before} 个小节（{gh_cfg['repo']}）" if _after > _before else
+            f"已连接 GitHub 云备份（{gh_cfg['repo']}），云端暂无更多断点")
+        st.session_state.pop(f"gh_err_{pid_key}", None)
+    except Exception as e:  # noqa
+        st.session_state[f"gh_err_{pid_key}"] = str(e)
 
 # --------------------------------------------------------------------------- #
 # 顶部项目头部
@@ -313,7 +359,7 @@ with t_tender:
                 st.dataframe(pd.DataFrame(project["mark_rubric"])[["no", "item", "score", "criteria"]],
                              hide_index=True, width="stretch")
 
-    st.markdown("##### 技术暗标编制要求（对照检查表）" if DARK else "技术标编制要求（明标对照表）")
+    st.markdown("##### 技术暗标编制要求（对照检查表）" if DARK else "##### 技术标编制要求（明标对照表）")
     dark_df = pd.DataFrame(project["dark"]["rules"]).rename(columns={"k": "要求项", "v": "具体要求"})
     st.dataframe(dark_df, hide_index=True, width="stretch")
     if project["dark"].get("penalty"):
@@ -631,11 +677,20 @@ with t_plan:
 # ⑤ 正文生成（逐节生成 + 断点续跑）
 # --------------------------------------------------------------------------- #
 with t_gen:
-    st.markdown("#### 正文生成（逐小节生成 · 自动保存 · 断点续跑）")
+    st.markdown("#### 正文生成（分批生成 · 每节落盘 · 断点续跑）")
     cfg = get_api_cfg()
     llm_on = bool(cfg["api_key"] and cfg["base_url"] and cfg["model"])
     all_units = [(ch, u) for ch in plan["chapters"] for u in ch["units"]]
     total_u = len(all_units)
+
+    # 渲染计数前再次对齐磁盘断点（覆盖后台线程刚写入 / 其他标签页写入的内容）
+    try:
+        _disk_now = storage.load_sections(pid_key).get("sections", {})
+        if _disk_now:
+            storage.merge_sections(sections, _disk_now)
+    except Exception:
+        pass
+
     done_u = sum(1 for _, u in all_units if (sections.get(u["id"]) or {}).get("text"))
     total_chars = sum(writer.estimate_chars((sections.get(u["id"]) or {}).get("text", "")) for _, u in all_units)
     est_pages = total_chars / kb.CHARS_PER_PAGE
@@ -652,11 +707,36 @@ with t_gen:
     else:
         st.success(f"已配置大模型：{cfg['provider']} / {cfg['model']}（API Key 仅存于当前会话）")
 
+    if st.session_state.get(f"gh_err_{pid_key}"):
+        st.warning("GitHub 云备份提示：" + str(st.session_state.get(f"gh_err_{pid_key}"))[:240])
+    elif st.session_state.get(f"gh_note_{pid_key}"):
+        st.caption("☁️ " + st.session_state.get(f"gh_note_{pid_key}"))
+
+    queue_key = f"gen_queue_{pid_key}"
+    err_key = f"gen_err_{pid_key}"
+    target_key = f"gen_target_{pid_key}"
+    summary_key = f"gen_summary_{pid_key}"
+
+    if st.session_state.get(summary_key):
+        _sm = st.session_state[summary_key]
+        if _sm.get("ok") == _sm.get("total"):
+            st.success(f"✅ 本轮生成完成：{_sm['ok']}/{_sm['total']} 节，已全部保存。")
+        else:
+            st.warning(f"本轮生成结束：成功 {_sm.get('ok', 0)}/{_sm.get('total', 0)} 节。未成功的小节保持“未生成”，"
+                       "再次点击“继续生成剩余”只会补生成它们，不会重写已完成内容。")
+        if _sm.get("errors"):
+            st.error("以下小节未成功（已自动跳过，可稍后重试）：\n\n" + "\n".join(f"- {e}" for e in _sm["errors"][:12]))
+
     labels = [f"{u['num']}{u['title']}" for _, u in all_units]
     id_by_label = {lab: u["id"] for lab, (_, u) in zip(labels, all_units)}
     unit_by_id = {u["id"]: (ch, u) for ch, u in all_units}
 
     pending_labels = [lab for lab, (_, u) in zip(labels, all_units) if not (sections.get(u["id"]) or {}).get("text")]
+    queue = [i for i in (st.session_state.get(queue_key) or [])
+             if i in unit_by_id and not (sections.get(i) or {}).get("text")]
+    st.session_state[queue_key] = queue
+    running = bool(queue)
+
     c_sel, c_btn = st.columns([2.4, 1])
     with c_sel:
         picked = st.multiselect("选择要生成的小节（可搜索）", options=labels, default=pending_labels[:1],
@@ -664,71 +744,123 @@ with t_gen:
     with c_btn:
         st.write("")
         st.write("")
-        go_sel = st.button("🚀 生成所选小节", type="primary", width="stretch")
-        go_all = st.button(f"⏭ 生成全部未生成（{len(pending_labels)} 节）", width="stretch", disabled=not pending_labels)
+        go_sel = st.button("🚀 生成所选小节", width="stretch", disabled=running)
+        go_all = st.button(f"▶️ 继续生成剩余（{len(pending_labels)} 节）", type="primary", width="stretch",
+                           disabled=(not pending_labels) or running)
+    st.caption("防断线机制：每批只生成 3 节并立即落盘，然后自动续下一批直到队列完成；已完成的小节不会重复生成。"
+               "生成期间请勿关闭页面；若断线/刷新，重新打开后只补剩余小节。")
 
-    def run_generation(target_ids):
-        # 只生成仍未生成的小节（已生成的不覆盖）
-        target_ids = [i for i in target_ids if i in unit_by_id and not (sections.get(i) or {}).get("text")]
-        todo = [(unit_by_id[i][0], unit_by_id[i][1]) for i in target_ids]
-        if not todo:
-            return
-        progress = st.progress(0.0, text="准备生成…")
+    gh_enabled = bool(gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"])
+
+    def cloud_push_now():
+        """把当前磁盘断点上传 GitHub；返回错误字符串或 None（供工作线程直接调用）。"""
+        if not gh_enabled:
+            return None
+        try:
+            with _GH_LOCK:
+                cur = storage.load_sections(pid_key).get("sections", {})
+                gh_backup.push_sections(gh_cfg, _gh_path, cur, pid_key)
+            return None
+        except Exception as e:  # noqa
+            return str(e)
+
+    BATCH_SIZE = 3 if llm_on else 12
+    BATCH_SECONDS = 240 if llm_on else 90
+
+    def run_batch(todo):
+        """生成一小批（≤BATCH_SIZE 节），每节完成即写盘；返回 (完成数, 错误列表)。"""
+        progress = st.progress(0.0, text=f"正在生成本批 {len(todo)} 节…")
         status_box = st.empty()
-        errors = []
-        done = [0]
-        lock = threading.Lock()
+        errs = []
+        done_n = 0
 
         def one(ch, u):
-            """单节生成：失败自动重试 2 次；成功后立即写盘（即使页面刷新/中断也不丢已完成内容）。"""
             last_err = None
-            for attempt in range(3):
+            attempts = 2 if llm_on else 1
+            for attempt in range(attempts):
                 try:
                     text, src = writer.generate_section(project, ch, u, cfg if llm_on else None)
                     if text and text.strip():
-                        storage.save_section(pid_key, u["id"], text, src)
-                        return u["id"], text, src
+                        if not storage.save_section(pid_key, u["id"], text, src):
+                            raise RuntimeError("断点写入磁盘失败（存储目录不可写）")
+                        return u["id"], text, src, cloud_push_now()
                     last_err = RuntimeError("模型返回空内容")
                 except Exception as e:  # noqa
                     last_err = e
-                time.sleep(min(2 * (attempt + 1), 8))
+                if attempt + 1 < attempts:
+                    time.sleep(min(3 * (attempt + 1), 8))
             raise last_err if last_err else RuntimeError("生成失败")
 
         ex = ThreadPoolExecutor(max_workers=2 if llm_on else 8)
         futs = {ex.submit(one, ch, u): u for ch, u in todo}
         pending_futs = set(futs.keys())
+        deadline = time.time() + BATCH_SECONDS
         try:
             while pending_futs:
-                done_set, pending_futs = wait(pending_futs, timeout=600, return_when=FIRST_COMPLETED)
-                if not done_set:
-                    errors.append("部分小节超过 10 分钟未返回，已暂停本轮；已完成内容均已保存，可再次点击“生成全部未生成”从中断处继续")
+                remain = deadline - time.time()
+                if remain <= 0:
+                    for fut in pending_futs:
+                        u = futs[fut]
+                        errs.append(f"{u['num']}{u['title']}：超过 {BATCH_SECONDS} 秒未返回，已跳过（可重试）")
                     break
+                done_set, pending_futs = wait(pending_futs, timeout=min(5.0, remain), return_when=FIRST_COMPLETED)
                 for fut in done_set:
                     u = futs[fut]
                     try:
-                        uid, text, src = fut.result()
-                        with lock:
-                            sections[uid] = {"text": text, "source": src}
+                        uid, text, src, gh_err = fut.result()
+                        sections[uid] = {"text": text, "source": src}
+                        if gh_err:
+                            st.session_state[f"gh_err_{pid_key}"] = "云备份上传失败：" + gh_err
                     except Exception as e:  # noqa
-                        errors.append(f"{u['num']}{u['title']}：{e}")
-                    done[0] += 1
-                    progress.progress(done[0] / len(todo),
-                                      text=f"已完成 {done[0]}/{len(todo)} 节（已逐节保存，中断后再次点击可续跑）")
+                        errs.append(f"{u['num']}{u['title']}：{e}")
+                    done_n += 1
+                    progress.progress(min(1.0, done_n / max(1, len(todo))),
+                                      text=f"本批已完成 {done_n}/{len(todo)} 节（逐节落盘，中断后只补未生成的）")
                     status_box.caption(f"最近完成：{u['num']}{u['title']}")
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
         progress.empty()
         status_box.empty()
-        for uid in target_ids:
-            st.session_state.pop(f"ta_{pid_key}_{uid}", None)
-        if errors:
-            st.error("以下小节生成失败或未完成（已完成的小节均已保存，可再次点击继续生成）：\n\n" + "\n".join(f"- {e}" for e in errors[:12]))
-        st.rerun()
+        for uid in [u["id"] for _, u in todo]:
+            if (sections.get(uid) or {}).get("text"):
+                st.session_state.pop(f"ta_{pid_key}_{uid}", None)
+        return done_n, errs
 
-    if go_sel and picked:
-        run_generation([id_by_label[x] for x in picked])
-    if go_all and pending_labels:
-        run_generation([id_by_label[x] for x in pending_labels])
+    # 按钮：入队（不直接跑完，统一走下面的分批自动推进）
+    start_ids = None
+    if go_sel:
+        if picked:
+            start_ids = [id_by_label[x] for x in picked]
+    elif go_all and pending_labels:
+        start_ids = [id_by_label[x] for x in pending_labels]
+    if start_ids is not None:
+        start_ids = [i for i in start_ids if i in unit_by_id and not (sections.get(i) or {}).get("text")]
+        if start_ids:
+            st.session_state[queue_key] = list(start_ids)
+            st.session_state[target_key] = list(start_ids)
+            st.session_state[err_key] = []
+            st.session_state.pop(summary_key, None)
+            queue = list(start_ids)
+        else:
+            st.info("所选小节均已生成，无需重复生成。")
+
+    # 自动分批推进：每批 ≤ BATCH_SIZE 节 → 落盘 → st.rerun 续下一批；任何时刻断开最多只丢正在请求的 1~2 节
+    if queue:
+        batch_ids, rest = queue[:BATCH_SIZE], queue[BATCH_SIZE:]
+        todo = [(unit_by_id[i][0], unit_by_id[i][1]) for i in batch_ids]
+        _ok, _errs = run_batch(todo)
+        if _errs:
+            st.session_state[err_key] = list(st.session_state.get(err_key) or []) + _errs
+        st.session_state[queue_key] = rest
+        if rest:
+            st.rerun()
+        else:
+            targets = st.session_state.get(target_key) or batch_ids
+            ok_total = sum(1 for uid in targets if (sections.get(uid) or {}).get("text"))
+            st.session_state[summary_key] = {"ok": ok_total, "total": len(targets),
+                                             "errors": list(st.session_state.get(err_key) or [])}
+            st.session_state[queue_key] = []
+            st.rerun()
 
     # 数据管理：备份 / 恢复 / 清空
     with st.expander("💾 已保存正文管理（备份 / 恢复 / 清空）", expanded=False):
@@ -738,7 +870,31 @@ with t_gen:
         except Exception:
             pass
         saved_n = sum(1 for v in (saved or {}).get("sections", {}).values() if v.get("text"))
-        st.caption(f"当前项目磁盘上已保存 {saved_n} 个小节正文（每生成一节即落盘；刷新页面、切换标签或服务重启后自动恢复）。")
+        st.caption(f"当前项目磁盘上已保存 {saved_n} 个小节正文（每生成一节即落盘；刷新页面、切换标签后自动恢复）。")
+        if gh_enabled:
+            g1, g2 = st.columns(2)
+            if g1.button("☁️ 立即备份到 GitHub", key=f"gh_push_now_{pid_key}", width="stretch"):
+                _gerr = cloud_push_now()
+                if _gerr:
+                    st.error("云备份失败：" + _gerr)
+                else:
+                    st.success(f"已上传 {saved_n} 个小节到 {gh_cfg['repo']}（{gh_cfg['branch']}）。")
+            if g2.button("🔄 从 GitHub 拉取断点", key=f"gh_pull_now_{pid_key}", width="stretch"):
+                try:
+                    _rem, _ = gh_backup.fetch_sections(gh_cfg, _gh_path)
+                    if _rem:
+                        n_before = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
+                        storage.merge_sections(sections, _rem)
+                        storage.save_all_sections(pid_key, sections)
+                        n_after = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
+                        st.success(f"云端拉取完成：新增 {n_after - n_before} 节（云端共 {len(_rem)} 节）。")
+                        st.rerun()
+                    else:
+                        st.info("云端还没有该项目的断点文件。")
+                except Exception as e:  # noqa
+                    st.error(f"拉取失败：{e}")
+        else:
+            st.caption("提示：未启用 GitHub 云备份。Streamlit 云端重新部署/重启会清空服务器断点文件，建议在左侧「☁️ 断点云备份」配置一个私有备份仓库。")
         b1, b2, b3 = st.columns(3)
         backup = json.dumps({"project": pid_key, "sections": {k: v for k, v in sections.items() if v.get("text")},
                              "plan": plan}, ensure_ascii=False, indent=1).encode("utf-8")
@@ -765,7 +921,17 @@ with t_gen:
                 storage.clear_sections(pid_key)
             except Exception:
                 pass
+            if gh_enabled:
+                try:
+                    with _GH_LOCK:
+                        gh_backup.push_sections(gh_cfg, _gh_path, {}, pid_key)
+                except Exception:
+                    pass
             st.session_state["sections"][pid_key] = {}
+            st.session_state[queue_key] = []
+            st.session_state[target_key] = []
+            st.session_state.pop(summary_key, None)
+            st.session_state.pop(err_key, None)
             for k in [k for k in st.session_state.keys() if str(k).startswith(f"ta_{pid_key}_")]:
                 st.session_state.pop(k, None)
             st.rerun()
@@ -869,7 +1035,7 @@ with t_check:
 
     filled = sum(1 for ch in plan["chapters"] for u in ch["units"] if (sections.get(u["id"]) or {}).get("text"))
     total_u = sum(len(ch["units"]) for ch in plan["chapters"])
-    st.caption(f"当前已生成 {filled}/{total_u} 小节；未生成的小节导出为“本节内容待补充。”。" + export_tip)
+    st.caption(f"当前已生成 {filled}/{total_u} 小节；未生成的小节导出为“本节内容待补充”。" + export_tip)
 
     c_ex1, c_ex2 = st.columns([1, 1.2])
     if c_ex1.button(btn_label, type="primary", width="stretch"):
@@ -938,7 +1104,7 @@ with t_about:
         ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：自动识别页数限制、暗标/明标规则、评分项、清单项；解析施工图 PDF 得到图纸目录、专业构成、设计参数，并可 AI 提炼图纸会审要点"),
         ("2. 依据评审项生成目录，按分值分配页数", "④ 目录与页数：按评分分值占比自动配页、折算目标字数，逐章展开二级目录"),
         ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑥ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
-        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：逐小节调用大模型 API 生成（自动注入图纸要点），或离线要点草稿；逐节落盘自动保存，刷新/中断后可断点续跑；支持在线编辑与备份恢复"),
+        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：逐小节调用大模型 API 生成（自动注入图纸要点），或离线要点草稿；逐节落盘自动保存，分批（每批3节）自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、JSON 备份与可选 GitHub 私有仓库云备份"),
         ("5. 大篇幅标书扩展三、四级目录分块生成", "⑤ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
         ("6. 暗标格式与内容一致性质检", "⑦ 体检：暗标 14 项暗标合规检查；明标核对通用模板格式、封面、目录、页眉页码与完整性"),
         ("7. 导出合规技术标", "⑦ 导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word"),
@@ -978,4 +1144,4 @@ API Key : 在 DeepSeek 开放平台获取
 Base URL: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.3 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增图纸分析（PDF/DWG/DXF/图纸文本包）、逐节落盘断点续跑与 API 重试 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.4 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增图纸分析（PDF/DWG/DXF/图纸文本包）、分批断点续跑（每批3节防断线）与 GitHub 私有仓库云备份（可选） · 仅用于内部技术标编制辅助")
