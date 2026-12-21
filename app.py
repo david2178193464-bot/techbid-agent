@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """技术标智能编制平台（Streamlit）。
 
-功能：招标要求解析 → 工程量清单解析 → 施工图（图纸）分析 → 评分权重目录/页数分配 → 正文生成（大模型/离线草稿，逐节落盘断点续跑）
+功能：招标要求解析 → 工程量清单解析 → 评分权重目录/页数分配 → 正文生成（大模型/离线草稿）
 → 人材机/进度横道图/危大工程表 → 暗标合规 Word 导出 → 暗标体检。
 """
 import copy
@@ -204,7 +204,7 @@ def cached_parse_boq(data: bytes):
 
 with st.sidebar:
     st.title("📑 技术标智能编制平台")
-    st.caption("招标解析 · 图纸分析 · 目录配页 · 正文生成 · 暗标合规导出")
+    st.caption("招标解析 · 目录配页 · 正文生成 · 暗标合规导出")
 
     options = {f"{p['short']}｜{p['category']}": p["id"] for p in kb.PROJECTS}
     options["＋ 自定义项目（上传招标文件）"] = "custom"
@@ -375,12 +375,26 @@ with t_boq:
 # --------------------------------------------------------------------------- #
 with t_dwg:
     st.markdown("#### 施工图分析（图纸目录 · 设计参数 · 设计说明提炼）")
-    st.caption("上传施工图 PDF 或多份 DWG/DXF（可打包 ZIP）后，平台自动识别图纸目录、专业构成与主要设计参数；"
-               "配置大模型后可一键提炼“图纸会审要点”，并在正文生成时自动注入写作提示词。DWG 未解析图形内容，仅按文件名整理清单（如需提取内容请导出 PDF）。")
+    st.caption("上传施工图 PDF、DWG、DXF 或本地小助手生成的「图纸文本包.zip」后，平台自动识别图纸目录、专业构成与主要设计参数；"
+               "配置大模型后可一键提炼“图纸会审要点”，并在正文生成时自动注入写作提示词。")
+    with st.expander("📐 DWG（CAD）图纸怎么处理？——两种方式，无需人工转 PDF", expanded=False):
+        st.markdown("""
+- **方式一（推荐，任意版本 DWG 都能读）**：在装有 AutoCAD 的电脑上运行本地小助手 `tools/cad_text_agent/一键提取图纸文字.bat`，
+  把图纸文件夹拖进窗口回车（例如 `D:\\标`），它调用 AutoCAD 核心控制台（accoreconsole）无界面批量提取全部 DWG 的文字，
+  生成 `*_图纸文本包.zip`；把该 zip 上传到本页即可得到图纸目录、设计参数与 AI 图纸要点。小助手只在本机运行，不上传、不修改原图纸。
+- **方式二（直接上传 DWG）**：平台云端内置 DWG 文字解析（纯 Python，支持 AutoCAD 2004/2005/2006/2007 格式的 TEXT/MTEXT/ATTRIB）；
+  更高版本（2010 及以上）DWG 直接上传时会自动回退为“按文件名整理图纸清单”，建议改用方式一，或在 CAD 中另存为 DXF / 2004 格式 DWG 后上传。
+""")
 
     def _do_analyze_upload(uploaded):
-        """解析上传的图纸文件（PDF/DWG/DXF/ZIP），返回单个分析结果。"""
-        items, dwg_files = [], []
+        """解析上传的图纸文件（PDF / DWG / DXF / CAD 文字包 ZIP），返回单个分析结果。"""
+        items, dwg_name_only, skipped = [], [], []
+        direct_parsed = [0]
+
+        def _short(e):
+            msg = str(e) or "解析失败"
+            return msg[:150] + ("…" if len(msg) > 150 else "")
+
         for up in uploaded or []:
             nm = up.name
             data = up.getvalue()
@@ -391,7 +405,7 @@ with t_dwg:
                         items.append(drawings.analyze_pdf(nm, data))
                 elif low.endswith(".zip"):
                     zf = zipfile.ZipFile(io.BytesIO(data))
-                    pdf_in_zip, dwg_in_zip = [], []
+                    pdf_in_zip, dwg_in_zip, dump_in_zip = [], [], []
                     for info in zf.infolist():
                         if info.is_dir():
                             continue
@@ -402,32 +416,72 @@ with t_dwg:
                         if inl.endswith(".pdf"):
                             pdf_in_zip.append((info.filename, zf.read(info)))
                         elif inl.endswith((".dwg", ".dxf")):
-                            dwg_in_zip.append({"name": base, "path": info.filename})
+                            dwg_in_zip.append((info.filename, base, zf.read(info)))
                         elif inl.endswith((".txt", ".md")):
                             try:
                                 txt = zf.read(info).decode("utf-8", errors="ignore")
-                                if len(txt.strip()) > 30:
-                                    items.append({"source": "txt", "files": [{"name": info.filename, "pages": None, "type": "txt"}],
-                                                  "title": "", "design_unit": "", "sheets": [], "discipline_counts": {},
-                                                  "params": [], "keywords": [], "notes_excerpt": txt[:8000],
-                                                  "ai_summary": "", "summary": ""})
                             except Exception:
-                                pass
+                                continue
+                            if drawings.is_text_dump(txt):
+                                dump_in_zip.append((info.filename, txt))
+                            elif len(txt.strip()) > 30:
+                                items.append({"source": "txt", "files": [{"name": info.filename, "pages": None, "type": "txt"}],
+                                              "title": "", "design_unit": "", "sheets": [], "discipline_counts": {},
+                                              "params": [], "keywords": [], "notes_excerpt": txt[:8000],
+                                              "ai_summary": "", "summary": ""})
                     for fn, b in pdf_in_zip[:20]:
                         try:
                             with st.spinner(f"正在解析 {fn} …"):
                                 items.append(drawings.analyze_pdf(fn, b))
                         except Exception as e:  # noqa
                             st.warning(f"{fn} 解析失败：{e}")
-                    dwg_files += dwg_in_zip
-                elif low.endswith((".dwg", ".dxf")):
-                    dwg_files.append({"name": nm, "path": nm})
+                    for arc, txt in dump_in_zip:
+                        try:
+                            items.append(drawings.analyze_text_dump(arc, txt, arc))
+                        except Exception as e:  # noqa
+                            st.warning(f"{arc} 解析失败：{e}")
+                    for arc, base, b in dwg_in_zip:
+                        if base.lower().endswith(".dxf"):
+                            try:
+                                items.append(drawings.analyze_dxf(base, b, arc))
+                                direct_parsed[0] += 1
+                            except Exception as e:  # noqa
+                                skipped.append((base, _short(e)))
+                                dwg_name_only.append({"name": base, "path": arc})
+                            continue
+                        if direct_parsed[0] >= 60:
+                            dwg_name_only.append({"name": base, "path": arc})
+                            continue
+                        try:
+                            with st.spinner(f"正在云端解析 DWG（{direct_parsed[0] + 1}）：{base} …"):
+                                items.append(drawings.analyze_dwg_bytes(base, b, arc))
+                            direct_parsed[0] += 1
+                        except Exception as e:  # noqa
+                            skipped.append((base, _short(e)))
+                            dwg_name_only.append({"name": base, "path": arc})
+                elif low.endswith(".dwg"):
+                    try:
+                        with st.spinner(f"正在云端解析 DWG：{nm} …"):
+                            items.append(drawings.analyze_dwg_bytes(nm, data, nm))
+                    except Exception as e:  # noqa
+                        skipped.append((nm, _short(e)))
+                        dwg_name_only.append({"name": nm, "path": nm})
+                elif low.endswith(".dxf"):
+                    try:
+                        with st.spinner(f"正在解析 DXF：{nm} …"):
+                            items.append(drawings.analyze_dxf(nm, data, nm))
+                    except Exception as e:  # noqa
+                        skipped.append((nm, _short(e)))
+                        dwg_name_only.append({"name": nm, "path": nm})
                 else:
                     st.warning(f"暂不支持的文件类型：{nm}")
             except Exception as e:  # noqa
                 st.warning(f"{nm} 解析失败：{e}")
-        if dwg_files:
-            items.append(drawings.analyze_dwg_names(dwg_files))
+        if skipped:
+            st.warning("以下图纸未能在云端直接提取文字，已自动回退为“按文件名整理清单”（可用本地小助手生成图纸文本包后上传）：\n\n"
+                       + "\n".join(f"- {b}：{m}" for b, m in skipped[:6]) + (f"\n- …… 共 {len(skipped)} 个文件" if len(skipped) > 6 else ""))
+        if dwg_name_only:
+            items.append(drawings.analyze_dwg_names(dwg_name_only))
         return drawings.merge_analyses(items)
 
     up_dwg = st.file_uploader("上传图纸（支持 PDF / DWG / DXF / ZIP，可多选）",
@@ -526,7 +580,7 @@ with t_dwg:
             st.session_state.pop(f"dwg_sig_{pid_key}", None)
             st.rerun()
     else:
-        st.info("当前项目暂无图纸分析数据。上传施工图 PDF（或 DWG/DXF 清单）后即可查看图纸目录、设计参数，并用于正文生成。")
+        st.info("当前项目暂无图纸分析数据。可上传施工图 PDF、DWG、DXF，或用本地小助手（tools/cad_text_agent）生成的「图纸文本包.zip」，即可查看图纸目录、设计参数并用于正文生成。")
 
 # --------------------------------------------------------------------------- #
 # ④ 目录与页数
@@ -895,25 +949,24 @@ with t_about:
     col1, col2 = st.columns(2)
     with col1:
         st.markdown(f"""
-- **预置标的 1**：河北金融学院学生宿舍建设项目工程施工一标段（施工总承包，暗标 80 分，页数 ≤150 页，含 1546 条工程量清单项；附 71 个 DWG 图纸文件清单）
+- **预置标的 1**：河北金融学院学生宿舍建设项目工程施工一标段（施工总承包，暗标 80 分，页数 ≤150 页，含 1546 条工程量清单项）
 - **预置标的 2**：河北交通职业技术学院栾城校区 5#学生宿舍、1#食堂建设项目工程总承包（二标段）（EPC，暗标 100 分，页数 ≤100 页）
-- **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（施工总承包·**明标**，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板；附 50 页施工图 PDF 解析：24 张图纸目录、12 类设计参数与 AI 提炼的图纸会审要点）
+- **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（施工总承包·**明标**，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板）
 - **知识库**：{len(kb.KNOWLEDGE.get('entries', []))} 类章节写作要点 + 三套样本标书的二级目录结构
 - **资源模板**：房建及环境修复两套（施工机械 {len(kb.TEMPLATES.get('mech', []))}+{len(kb.TEMPLATES.get('env_mech', []))} 项、试验检测仪器 {len(kb.TEMPLATES.get('instruments', []))}+{len(kb.TEMPLATES.get('env_instruments', []))} 项、劳动力工种 {len(kb.TEMPLATES.get('labor', []))}+{len(kb.TEMPLATES.get('env_labor', []))} 个、危大工程 {len(kb.TEMPLATES.get('hazards', []))}+{len(kb.TEMPLATES.get('env_hazards', []))} 项）
 """)
     with col2:
         st.markdown("""
-- **技术架构**：Streamlit + Python；`pymupdf` 解析 PDF 图纸/招标文件、`python-docx` 读写 Word；大模型走 OpenAI 兼容接口（火山方舟 / DeepSeek / 通义千问 / 智谱等）
-- **断点续跑**：每生成一节即写入 `userdata/sections_{项目}.json`（Streamlit Cloud 上为容器临时磁盘，重启后会重置）；支持备份/恢复 JSON
-- **隐私**：API Key 只保存在当前浏览器会话；不上传、不写日志、不写入仓库
+- **技术架构**：Streamlit + Python；`pymupdf` 解析 PDF、`python-docx` 读写 Word、`ezdxf` 解析 DXF；DWG 走“云端纯 Python 解析（2004/2007 格式）+ 本地 CAD 小助手 `tools/cad_text_agent`（AutoCAD accoreconsole，任意版本批量提取全文文字）”；大模型走 OpenAI 兼容接口（火山方舟 / DeepSeek / 通义千问 / 智谱等）
+- **隐私**：API Key 只保存在当前浏览器会话；本地小助手只在本机运行，不上传、不修改原图纸
 - **部署**：代码在 GitHub，Streamlit Community Cloud 一键部署（main 分支 / `app.py`）
-- **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准；DWG 图纸仅按文件名整理清单，需解析图形内容请导出 PDF 上传；明标导出模板可按招标文件“投标文件格式”自行调整
+- **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准；明标导出模板可按招标文件“投标文件格式”自行调整；AutoCAD 2010 及以上格式 DWG 请用本地小助手提取文字包（或另存为 DXF / 2004 格式 DWG）后上传
 """)
 
     with st.expander("大模型 API 配置示例（火山方舟 / DeepSeek）"):
         st.code("""# 火山方舟（豆包）
 Base URL: https://ark.cn-beijing.volces.com/api/v3
-模型名称: 例如 doubao-seed-2-1-lite-260915（或控制台创建的推理接入点 ID，如 ep-2025xxxx）
+模型名称: 控制台创建的推理接入点 ID（如 ep-2025xxxx）或支持的模型名
 API Key : 在火山方舟控制台获取
 
 # DeepSeek
@@ -925,4 +978,4 @@ API Key : 在 DeepSeek 开放平台获取
 Base URL: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.2 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增图纸分析、逐节落盘断点续跑与 API 重试 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.3 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增图纸分析（PDF/DWG/DXF/图纸文本包）、逐节落盘断点续跑与 API 重试 · 仅用于内部技术标编制辅助")
