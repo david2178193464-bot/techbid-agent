@@ -11,7 +11,7 @@ def _factor(project: dict) -> float:
 
 
 def _is_env(project: dict) -> bool:
-    """环境修复/渣场治理类项目（人员机械模板与房建不同）。"""
+    """环境修复/渣场治理类项目（人员机械模板与方法不同）。"""
     return project.get("tables_profile") == "environmental"
 
 
@@ -205,7 +205,7 @@ def gantt_html(project: dict) -> str:
         cells = "".join(
             f'<td class="bar"><div style="background:#111;height:12px;width:100%"></div></td>'
             if f else "<td></td>" for f in fill)
-        body.append(f"<tr><td>{row[0]}</td><td class='name'>{row[1]}</td><td>{row[3]}</td>"
+        body.append(f"<tr><td>{row[0]}</td><td class='name'>{row[1]}</td><td>{row[2]}</td>"
                     f"<td>{row[3]}</td><td>{row[4]}</td>{cells}</tr>")
     return f"""
     <style>
