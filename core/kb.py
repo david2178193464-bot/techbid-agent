@@ -26,11 +26,22 @@ def _load(name: str):
 
 
 def _load_optional(name: str):
-    """读取增量数据文件（不存在时返回 None）。"""
+    """读取增量数据文件（不存在时返回 None）。
+
+    同时支持 ``<name>.gz.b64``（gzip + base64 压缩存储，减小仓库体积）：
+    明文 json 优先；只有压缩版时自动解压读取。
+    """
     path = os.path.join(DATA_DIR, name)
-    if not os.path.exists(path):
-        return None
-    return _load(name)
+    if os.path.exists(path):
+        return _load(name)
+    packed = path + ".gz.b64"
+    if os.path.exists(packed):
+        import base64
+        import gzip
+        with open(packed, "rb") as f:
+            raw = gzip.decompress(base64.b64decode(f.read()))
+        return json.loads(raw.decode("utf-8"))
+    return None
 
 
 def _merge_projects(base: list, extra) -> list:
