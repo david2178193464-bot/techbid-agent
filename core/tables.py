@@ -10,18 +10,27 @@ def _factor(project: dict) -> float:
     return min(2.2, max(0.6, area / 15000.0))
 
 
+def _is_env(project: dict) -> bool:
+    """环境修复/渣场治理类项目（人员机械模板与房建不同）。"""
+    return project.get("tables_profile") == "environmental"
+
+
 def mech_table(project: dict) -> dict:
     buildings = int(project.get("buildings") or 1)
     f = _factor(project)
     rows = []
-    for i, r in enumerate(kb.TEMPLATES["mech"], 1):
-        if r["scale"] == "building":
-            qty = int(r["qty"]) * max(1, buildings)
-        elif r["scale"] == "area":
-            qty = max(1, int(round(r["qty"] * f)))
-        else:
-            qty = int(r["qty"])
-        rows.append([i, r["name"], r["model"], qty, "中国", "2024", r["power"], r["capacity"], r["use"], ""])
+    if _is_env(project):
+        for i, r in enumerate(kb.TEMPLATES["env_mech"], 1):
+            rows.append([i, r["name"], r["model"], int(r["qty"]), "中国", "2024", r["power"], r["capacity"], r["use"], ""])
+    else:
+        for i, r in enumerate(kb.TEMPLATES["mech"], 1):
+            if r["scale"] == "building":
+                qty = int(r["qty"]) * max(1, buildings)
+            elif r["scale"] == "area":
+                qty = max(1, int(round(r["qty"] * f)))
+            else:
+                qty = int(r["qty"])
+            rows.append([i, r["name"], r["model"], qty, "中国", "2024", r["power"], r["capacity"], r["use"], ""])
     return {"key": "mech", "title": "拟投入本工程的主要施工设备表",
             "columns": ["序号", "设备名称", "型号规格", "数量", "国别产地", "制造年份",
                         "额定功率（kW）", "生产能力", "用于施工部位", "备注"],
@@ -31,9 +40,13 @@ def mech_table(project: dict) -> dict:
 def instrument_table(project: dict) -> dict:
     f = _factor(project)
     rows = []
-    for i, r in enumerate(kb.TEMPLATES["instruments"], 1):
-        qty = max(1, int(round(int(r["qty"]) * min(1.6, max(0.8, f)))))
-        rows.append([i, r["name"], r["model"], qty, "中国", "2025", r["hours"], r["use"], ""])
+    if _is_env(project):
+        for i, r in enumerate(kb.TEMPLATES["env_instruments"], 1):
+            rows.append([i, r["name"], r["model"], int(r["qty"]), "中国", "2025", r["hours"], r["use"], ""])
+    else:
+        for i, r in enumerate(kb.TEMPLATES["instruments"], 1):
+            qty = max(1, int(round(int(r["qty"]) * min(1.6, max(0.8, f)))))
+            rows.append([i, r["name"], r["model"], qty, "中国", "2025", r["hours"], r["use"], ""])
     return {"key": "instruments", "title": "拟配备本工程的试验和检测仪器设备表",
             "columns": ["序号", "仪器设备名称", "型号规格", "数量", "国别产地", "制造年份",
                         "已使用台时数", "用途", "备注"],
@@ -41,13 +54,14 @@ def instrument_table(project: dict) -> dict:
 
 
 def labor_table(project: dict) -> dict:
-    stages = kb.TEMPLATES["labor_stages"]
+    env = _is_env(project)
+    stages = kb.TEMPLATES["env_labor_stages"] if env else kb.TEMPLATES["labor_stages"]
     f = _factor(project)
     rows = []
     totals = [0] * len(stages)
     peak_all = 0
-    for r in kb.TEMPLATES["labor"]:
-        if r["trade"] == "管理人员":
+    for r in (kb.TEMPLATES["env_labor"] if env else kb.TEMPLATES["labor"]):
+        if env or r["trade"] == "管理人员":
             counts = list(r["counts"])
         else:
             counts = [0 if c == 0 else max(1, int(round(c * f))) for c in r["counts"]]
@@ -64,7 +78,7 @@ def labor_table(project: dict) -> dict:
 
 def hazard_table(project: dict) -> dict:
     rows = []
-    for i, h in enumerate(kb.TEMPLATES["hazards"], 1):
+    for i, h in enumerate(kb.TEMPLATES["env_hazards"] if _is_env(project) else kb.TEMPLATES["hazards"], 1):
         rows.append([i, h["name"], h["part"], h["category"], h["risk"], h["control"]])
     return {"key": "hazards", "title": "本工程危大工程清单及管控措施表",
             "columns": ["序号", "危大工程名称", "所在部位", "类别", "主要风险", "管控要点"],
@@ -72,6 +86,24 @@ def hazard_table(project: dict) -> dict:
 
 
 def target_table(project: dict) -> dict:
+    if _is_env(project):
+        rows = [
+            ["进度目标", f"总工期{project.get('duration', '240日历天')}，按覆盖土剥离、危废渣清运、土壤及地下水修复、污水处理站建设、回填封场验收节点控制",
+             "项目经理、计划管理员", "覆盖土剥离完成、危废渣清完、修复达标、竣工验收", "月度进度对比、节点考核"],
+            ["质量目标", f"{project.get('quality', '合格')}，土壤及地下水修复效果达到设计与检测标准，池体抗渗及设备安装一次验收合格",
+             "项目技术负责人、质量负责人", "清挖验收、修复检测、闭水试验、分项验收", "检验批统计、第三方检测报告"],
+            ["安全目标", "无较大及以上事故、无亡人事故、无中毒窒息及坍塌事故，危大工程受控",
+             "项目经理、安全负责人", "深基坑、有限空间、危废运输、起重吊装、临电", "隐患排查率、整改闭环率"],
+            ["环保目标", "危废渣及渗滤液全过程防渗、防遗撒，扬尘噪声达标，无二次污染事件",
+             "项目经理、环保负责人", "清挖转运、暂存、修复、污水达标排放", "环境监测、检查通报"],
+            ["造价目标", "结算不超合同价及最高投标限价，变更签证受控",
+             "造价负责人、合同管理员", "清单计量、变更审批、进度款支付", "动态成本分析、结算审核"],
+            ["合同与分包目标", "按合同履约，劳务用工实名制，农民工工资按月足额支付",
+             "项目经理、合同管理员", "合同交底、劳务实名制、工资专户", "合同检查、工资发放台账"],
+        ]
+        return {"key": "targets", "title": "项目目标分解及考核表",
+                "columns": ["目标维度", "分解指标", "主要责任岗位", "控制节点", "考核方式"],
+                "rows": rows, "widths": [1.6, 4.6, 2.4, 3.4, 3.0]}
     rows = [
         ["进度目标", f"总工期{project.get('duration', '按合同工期')}，按基础、主体、装饰、竣工节点控制",
          "项目经理、计划管理员", "基础完成、主体封顶、装饰完成、竣工验收", "月度进度对比、节点考核"],
@@ -124,15 +156,15 @@ def tables_for_unit(title: str) -> list:
     t = title.replace(" ", "")
     if "主要施工资源配置" in t:
         out += ["mech", "instruments", "labor"]
-    if "主要施工设备表" in t or "主要机械设备配置" in t:
+    if "主要施工设备表" in t or "主要机械设备配置" in t or "施工机械设备配备" in t:
         out.append("mech")
     if "试验和检测仪器设备表" in t:
         out.append("instruments")
-    if "主要劳动力投入计划" in t or "劳动力计划表" in t:
+    if "主要劳动力投入计划" in t or "劳动力计划表" in t or "劳动力配置" in t:
         out.append("labor")
-    if "危大工程" in t:
+    if "危大工程" in t or "安全技术措施" in t:
         out.append("hazards")
-    if "进度计划网络图" in t or "工程进度计划与措施" in t or "进度图" in t:
+    if "进度计划网络图" in t or "工程进度计划与措施" in t or "进度图" in t or "进度计划图谱" in t or "进度网络图" in t:
         out.append("schedule")
     if "项目目标分解" in t:
         out.append("targets")
@@ -173,7 +205,7 @@ def gantt_html(project: dict) -> str:
         cells = "".join(
             f'<td class="bar"><div style="background:#111;height:12px;width:100%"></div></td>'
             if f else "<td></td>" for f in fill)
-        body.append(f"<tr><td>{row[0]}</td><td class='name'>{row[1]}</td><td>{row[2]}</td>"
+        body.append(f"<tr><td>{row[0]}</td><td class='name'>{row[1]}</td><td>{row[3]}</td>"
                     f"<td>{row[3]}</td><td>{row[4]}</td>{cells}</tr>")
     return f"""
     <style>
