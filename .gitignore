@@ -7,3 +7,4 @@ venv/
 *.session.json
 *.docx
 !docs/*.docx
+userdata/
