@@ -100,7 +100,7 @@ def _title_of_page(lines: list, code_idx: int) -> str:
             break
         if BAD_TITLE_RE.search(s):
             continue
-        if re.fullmatch(r"[\d\.\-/：:]+", s):
+        if re.fullmatch(r"[\d\.\-/:：]+", s):
             continue
         cands.append(s)
     if not cands:
@@ -132,10 +132,10 @@ def _extract_params(pages: list):
 def _aux_stats(full_text: str):
     """补充统计：混凝土强度等级、抗渗等级、管径规格。"""
     extra = []
-    cs = Counter(re.findall(r"C\d{2}", full_text))
+    cs = Counter(re.findall(r"(?<![A-Za-z0-9])C(?:15|20|25|30|35|40|45|50|55|60|65|70|75|80)(?![0-9])", full_text))
     if cs:
-        extra.append({"k": "混凝土等级提及", "v": "、".join(f"{k}×{v}" for k, v in cs.most_common(5)), "page": None})
-    ps = Counter(re.findall(r"(?<![A-Za-z])P\d{1,2}(?![0-9])", full_text))
+        extra.append({"k": "混凝土等级提及", "v": "、".join(f"{k}×{v}" for k, v in cs.most_common(6)), "page": None})
+    ps = Counter(re.findall(r"(?<![A-Za-z0-9])P(?:4|6|8|10|12)(?![0-9])", full_text))
     if ps:
         extra.append({"k": "抗渗等级提及", "v": "、".join(f"{k}×{v}" for k, v in ps.most_common(4)), "page": None})
     ds = Counter(re.findall(r"(?:DN|Ø|Φ|Ф|De|de)\s?\d{2,4}", full_text))
@@ -327,7 +327,8 @@ def analyze_dwg_names(files: list) -> dict:
     folders = Counter(os.path.dirname(s.get("file", "")) or "根目录" for s in sheets)
     summary = (f"DWG/DXF 图纸文件 {len(files)} 个（未解析图形内容，仅按文件名整理清单）；专业构成："
                + "、".join(f"{k}{v}个" for k, v in disc_counter.most_common())
-               + "。如需提取设计说明与参数，请将图纸导出为 PDF 后上传。")
+               + "。如需提取设计说明与参数：2004/2007 格式 DWG 可直接上传由云端解析（或另存为 DXF 上传）；"
+                 "AutoCAD 2010 及以上格式请用本地小助手 tools/cad_text_agent 一键提取“图纸文本包.zip”后上传。")
     return {
         "source": "dwg", "files": [{"name": f.get("name"), "pages": None, "type": "dwg"} for f in files],
         "title": "", "design_unit": "", "sheets": sheets, "discipline_counts": dict(disc_counter),
@@ -348,6 +349,9 @@ def merge_analyses(items: list) -> dict:
         out["files"] += a.get("files", [])
         out["sheets"] += a.get("sheets", [])
         for p in a.get("params", []):
+            pk = p.get("k", "")
+            if pk.endswith("提及") or pk == "管径规格":
+                continue  # 单张统计项噪声大，合并阶段统一重算
             if p["v"] not in [x["v"] for x in out["params"]]:
                 out["params"].append(p)
         for k in a.get("keywords", []):
@@ -362,6 +366,12 @@ def merge_analyses(items: list) -> dict:
         if not out["design_unit"] and a.get("design_unit"):
             out["design_unit"] = a["design_unit"]
     out["notes_excerpt"] = "\n\n".join(out["notes_excerpt"])[:12000]
+    try:
+        for p in _aux_stats(out["notes_excerpt"]):
+            if p["v"] not in [x["v"] for x in out["params"]]:
+                out["params"].append(p)
+    except Exception:
+        pass
     out["ai_summary"] = "\n\n".join(out["ai_summary"])
     out["sheets"] = out["sheets"][:400]
     dc = Counter(s.get("discipline", "其他") for s in out["sheets"])
@@ -372,7 +382,14 @@ def merge_analyses(items: list) -> dict:
     if dc:
         parts.append("专业构成：" + "、".join(f"{k}{v}张" for k, v in dc.most_common()))
     if out["params"]:
-        parts.append("主要设计参数：" + "；".join(f"{p['k']}：{p['v']}" for p in out["params"][:10]))
+        sp, sk = [], set()
+        for p in out["params"]:
+            if p.get("k") in sk:
+                continue
+            sk.add(p.get("k")); sp.append(p)
+            if len(sp) >= 10:
+                break
+        parts.append("主要设计参数：" + "；".join(f"{p['k']}：{p['v']}" for p in sp))
     if out["keywords"]:
         parts.append("图纸关键词：" + "、".join(out["keywords"][:15]))
     out["summary"] = "。".join(parts) + "。"
@@ -472,3 +489,205 @@ def drawing_context(project: dict, unit_title: str = "", chapter_title: str = ""
             parts.append("设计说明相关原文：" + ex)
     text = "\n".join(parts).strip()
     return text[:limit]
+
+
+# --------------------------------------------------------------------------- #
+# DWG / DXF / CAD 文字包解析（云端直接解析 DWG、DXF，及本地小助手提取的文字包）
+# --------------------------------------------------------------------------- #
+_MT_CODE_RE = re.compile(r"\\[ACcFfHhQqTtWwLlOoKkp][^;\\]*;")
+_DUMP_TYPES = {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"}
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def clean_mtext(t: str) -> str:
+    """清洗 CAD 文字：MTEXT 格式码、特殊符号、控制字符。"""
+    s = str(t or "").replace("\x00", "")
+    s = s.replace("\\P", "\n").replace("\\p", "\n").replace("\\~", " ").replace("\\X", "\n").replace("\\x", "\n")
+    s = _MT_CODE_RE.sub("", s)
+    s = s.replace("{", "").replace("}", "")
+    s = s.replace("%%d", "°").replace("%%D", "°").replace("%%c", "Φ").replace("%%C", "Φ")
+    s = s.replace("%%p", "±").replace("%%P", "±").replace("%%u", "").replace("%%U", "").replace("%%o", "").replace("%%O", "")
+    s = s.replace("\\", "")
+    s = re.sub(r"[ \t]+", " ", s)
+    return s.strip()
+
+
+def is_text_dump(text: str) -> bool:
+    """判断文本是否为 CAD 文字包格式（类型\\t图层\\t文字）。"""
+    for ln in (text or "").splitlines()[:60]:
+        parts = ln.split("\t")
+        if len(parts) >= 2 and parts[0].strip().upper() in _DUMP_TYPES:
+            return True
+    return False
+
+
+def _clean_texts_from_lines(lines):
+    out = []
+    for ln in lines:
+        ln = ln.rstrip("\r\n")
+        if not ln.strip():
+            continue
+        parts = ln.split("\t")
+        if len(parts) >= 2 and parts[0].strip().upper() in _DUMP_TYPES:
+            txt = parts[-1]
+        else:
+            txt = ln
+        for seg in clean_mtext(txt).split("\n"):
+            seg = seg.strip()
+            if seg:
+                out.append(seg)
+    return out
+
+
+_PATH_DISC = {"建筑": "建筑", "结构": "结构", "给排水": "给排水", "水施": "给排水", "暖通": "暖通", "电气": "电气",
+              "电施": "电气", "装饰": "装饰", "景观": "景观", "绿化": "景观", "总图": "总图", "工艺": "工艺"}
+
+
+def _path_discipline(rel_path: str) -> str:
+    """相对路径中若含明确专业目录名（如 …/建筑/xxx_t8.dwg），优先采用该专业。"""
+    for seg in re.split(r"[/\\]", rel_path or "")[:-1]:
+        s = seg.strip()
+        if s in _PATH_DISC:
+            return _PATH_DISC[s]
+    return ""
+
+
+def stem_sheet_info(rel_path: str, name_hint: str = ""):
+    """从文件名/相对路径给出（图号, 图名, 专业）。"""
+    raw = rel_path or name_hint
+    base = os.path.basename(raw) if raw else (name_hint or "")
+    stem = _strip_ext(base) if base else (name_hint or "")
+    parts = [p for p in re.split(r"[_\-\s]+", stem) if p]
+    no = ""
+    if parts and re.match(r"^[A-Za-z]{1,4}\d{0,6}$", parts[0]):
+        no = parts[0]
+    name = "_".join(parts[1:]) if (no and len(parts) > 1) else stem
+    disc = _path_discipline(rel_path) or guess_discipline((rel_path or "") + " " + stem)
+    return no, name, disc
+
+
+_BAD_PARAM_CHARS = "《》〈〉。；;，,"
+_BAD_PARAM_WORDS = ("规范", "规程", "图集", "详见", "参见", "应", "要求", "主体结构", "规定", "标准",
+                    "有关", "作为", "新型", "连通", "%%", "或")
+
+
+def _param_ok(k: str, v: str) -> bool:
+    """过滤 CAD 说明文字里抓出来的噪声参数（长句碎片、规范条文、同义反复）。"""
+    v = (v or "").strip().lstrip("：:")
+    if len(v) < 2 or len(v) > 28:
+        return False
+    if v.endswith("的"):
+        return False
+    if v.startswith(k) and len(v) <= len(k) + 2:
+        return False
+    if any(c in v for c in _BAD_PARAM_CHARS):
+        return False
+    if any(w in v for w in _BAD_PARAM_WORDS):
+        return False
+    return True
+
+
+def analyze_text_dump(filename: str, text: str, rel_path: str = "") -> dict:
+    """分析一张图纸的文字提取结果（CAD 文字包 / 云端 DWG 提取 / DXF 提取共用）。"""
+    lines = (text or "").splitlines()
+    texts = _clean_texts_from_lines(lines)
+    seen, uniq = set(), []
+    for t in texts:
+        if t not in seen:
+            seen.add(t)
+            uniq.append(t)
+    joined = "\n".join(uniq)
+    flat = re.sub(r"\s+", "", joined)
+    params = _extract_params([flat])
+    try:
+        params += _aux_stats(joined)
+    except Exception:
+        pass
+    params = [p for p in params if _param_ok(p.get("k", ""), p.get("v", ""))]
+    kw = Counter({k: joined.count(k) for k in KEYWORDS if joined.count(k) > 0})
+    keywords = [k for k, _ in kw.most_common(18)]
+    # 设计说明摘录：优先长句、含中文的说明性文字，并保持原顺序
+    cand = [(len(t), i, t) for i, t in enumerate(uniq) if len(t) >= 8 and _CJK_RE.search(t)]
+    cand.sort(key=lambda x: (-x[0], x[1]))
+    notes, total = [], 0
+    for _, _, t in sorted(cand[:160], key=lambda x: x[1]):
+        if total + len(t) > 8000:
+            break
+        notes.append(t)
+        total += len(t)
+    notes_excerpt = "\n".join(notes)
+    no, name, disc = stem_sheet_info(rel_path or filename, filename)
+    sheet = {"no": no, "name": name or filename, "discipline": disc, "page": None, "size": "", "file": (rel_path or filename)}
+    parts = [f"解析 {os.path.basename(filename)} 文字 {len(uniq)} 条"]
+    if params:
+        parts.append("主要设计参数：" + "；".join(f"{p['k']}：{p['v']}" for p in params[:8]))
+    if keywords:
+        parts.append("图纸关键词：" + "、".join(keywords[:10]))
+    return {
+        "source": "dwg", "files": [{"name": filename, "pages": None, "type": "dwg"}],
+        "title": "", "design_unit": "", "sheets": [sheet],
+        "discipline_counts": {disc: 1}, "params": params, "keywords": keywords,
+        "notes_excerpt": notes_excerpt, "ai_summary": "",
+        "summary": "。".join(parts) + "。", "text_count": len(uniq),
+    }
+
+
+def analyze_dwg_bytes(filename: str, data: bytes, rel_path: str = "") -> dict:
+    """云端直接解析 DWG 二进制（R18=2004/2005/2006，R21=2007），返回单张图纸分析。"""
+    from core import dwg_reader
+    res = dwg_reader.extract_dwg_texts(filename, data)
+    txt = "\n".join("TEXT\t\t" + t for t in res.get("texts", []))
+    an = analyze_text_dump(filename, txt, rel_path or filename)
+    an["summary"] = f"DWG 版本 {res.get('version', '')}；" + an["summary"]
+    return an
+
+
+def _write_tmp_file(suffix: str, data: bytes) -> str:
+    import tempfile
+    fd, p = tempfile.mkstemp(suffix=suffix, prefix="tb_dwg_")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return p
+
+
+def analyze_dxf(filename: str, data: bytes, rel_path: str = "") -> dict:
+    """用 ezdxf 解析 DXF（ASCII/Binary）中的 TEXT / MTEXT / ATTRIB 文字。"""
+    import ezdxf
+
+    tmp = _write_tmp_file(".dxf", data)
+    texts = []
+    try:
+        doc = ezdxf.readfile(tmp)
+
+        def _collect(layout):
+            for e in layout.query("TEXT MTEXT"):
+                try:
+                    t = e.dxf.text if e.dxftype() == "TEXT" else e.text
+                    if t:
+                        texts.append(str(t))
+                except Exception:
+                    pass
+            for ins in layout.query("INSERT"):
+                try:
+                    for a in ins.attribs:
+                        if a.dxf.text:
+                            texts.append(str(a.dxf.text))
+                except Exception:
+                    pass
+
+        _collect(doc.modelspace())
+        for lay in doc.layouts:
+            if lay.name != "Model":
+                try:
+                    _collect(lay)
+                except Exception:
+                    pass
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    txt = "\n".join("TEXT\t\t" + t for t in texts)
+    an = analyze_text_dump(filename, txt, rel_path or filename)
+    an["summary"] = "DXF 图纸；" + an["summary"]
+    return an
