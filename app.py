@@ -57,11 +57,14 @@ def build_custom_project(parsed: dict, page_limit: int, rubric: list, meta: dict
                 if str(ch["no"]) == str(ch_no).strip():
                     ch["score"] = float(r.get("score") or ch["score"])
     days = parse_duration_days(meta.get("duration", ""), 360)
+    is_open = "明标" in (meta.get("category") or "")
     return {
         "id": "custom",
         "short": meta.get("short") or "自定义项目",
         "name": meta.get("name") or "自定义项目",
         "category": meta.get("category") or "施工总承包（暗标）",
+        "is_dark": not is_open,
+        "page_limited": meta.get("page_limited", not is_open),
         "owner": meta.get("owner", ""),
         "agency": meta.get("agency", ""),
         "location": meta.get("location", ""),
@@ -80,7 +83,7 @@ def build_custom_project(parsed: dict, page_limit: int, rubric: list, meta: dict
         "num_style": "arabic",
         "rubric": rubric,
         "mark_rubric": [],
-        "dark": parsed.get("dark") or parser.DEFAULT_DARK,
+        "dark": parser.DEFAULT_OPEN if is_open else (parsed.get("dark") or parser.DEFAULT_DARK),
         "outline": outline,
         "schedule": generic_schedule(days),
         "boq": None,
@@ -148,7 +151,7 @@ def render_custom_setup():
             "limit_price": st.text_input("最高投标限价", value=parsed.get("limit_price", ""), key="c_price"),
             "scope": st.text_area("承包范围", value=parsed.get("scope", ""), height=68, key="c_scope"),
             "scale": st.text_area("工程规模（层数、面积、单体组成等）", value="", height=68, key="c_scale"),
-            "category": st.selectbox("承包类型", ["施工总承包（暗标）", "工程总承包EPC（暗标）", "其他"], key="c_cat"),
+            "category": st.selectbox("承包类型", ["施工总承包（暗标）", "工程总承包EPC（暗标）", "施工总承包（明标）", "工程总承包EPC（明标）", "其他"], key="c_cat"),
         })
     c2n, c2b = st.columns(2)
     meta["area_m2"] = c2n.number_input("总建筑面积（㎡，用于资源表折算）", min_value=1000, max_value=2000000, value=15000, step=1000, key="c_area")
@@ -156,8 +159,8 @@ def render_custom_setup():
 
     st.markdown("##### 技术标页数上限与评分项")
     c3, c4 = st.columns(2)
-    page_limit = c3.number_input("技术标页数上限（页）", min_value=20, max_value=500, value=int(parsed.get("page_limit") or 150), step=5, key="c_limit")
-    c4.metric("暗标要求识别", "识别到暗标条款" if parsed.get("has_dark") else "未识别到，按默认暗标要求")
+    page_limit = c3.number_input("技术标规划页数（暗标为页数上限；明标为建议篇幅）", min_value=20, max_value=500, value=int(parsed.get("page_limit") or 150), step=5, key="c_limit")
+    c4.metric("暗标/明标识别", "识别到暗标条款" if parsed.get("has_dark") else "未识别到暗标（明标或需人工确认）")
 
     default_rub = pd.DataFrame(parser.default_rubric())
     default_rub["chapters"] = default_rub["chapters"].apply(
@@ -166,8 +169,8 @@ def render_custom_setup():
                                 column_config={"chapters": st.column_config.TextColumn("对应章节号（逗号分隔）")})
     st.caption("评分项名称、分值、评分标准、对应章节号均可编辑；页数将按“分值权重”自动分配。")
 
-    with st.expander("暗标编制要求（自动识别的原文片段）"):
-        st.text(parsed.get("dark_snippet") or "未识别到“技术暗标编制”段落。默认按：A4、宋体四号、固定行距30磅、左对齐、首行缩进2字符、无页眉页脚页码、不设目录、不出现身份信息执行。")
+    with st.expander("暗标/明标编制要求（自动识别的原文片段）"):
+        st.text(parsed.get("dark_snippet") or "未识别到“技术暗标编制”段落。按承包类型处理：暗标按 A4、宋体四号、固定行距30磅、左对齐、首行缩进2字符、无页眉页脚页码、不设目录、不出现身份信息执行；明标按封面+目录+宋体小四+1.5倍行距+页码的通用格式执行。")
 
     if st.button("💾 保存为当前自定义项目", type="primary"):
         rubric = []
@@ -212,7 +215,7 @@ with st.sidebar:
         st.slider("温度 temperature", 0.0, 1.0, 0.6, 0.05, key="temperature")
         st.caption("不配置 API Key 时，平台使用内置要点库生成“离线要点草稿”，目录、配页、表格、暗标导出与体检功能不受影响。")
     st.divider()
-    st.caption("数据来源：河北金融学院学生宿舍一标段、河北交通职业技术学院二标段两套真实招标文件（评分办法、暗标编制要求、工程量清单）。")
+    st.caption("数据来源：三套真实招标文件——河北金融学院学生宿舍一标段（施工总承包·暗标）、河北交通职业技术学院二标段（EPC·暗标）、广元市启明星危险废物渣场地下水污染综合防治工程（施工总承包·明标）的评分办法、编制要求与工程量清单。")
 
 # --------------------------------------------------------------------------- #
 # 读取当前项目
@@ -234,13 +237,19 @@ sections = st.session_state["sections"][pid_key]
 # 顶部项目头部
 # --------------------------------------------------------------------------- #
 st.markdown(f"### {project['name']}")
-tags = [f"**{project['category']}**", f"技术标页数 ≤ {project['page_limit']} 页"]
+DARK = kb.is_dark(project)
+PAGE_LIMITED = kb.is_page_limited(project)
+if PAGE_LIMITED:
+    page_tag = f"技术标页数 ≤ {project['page_limit']} 页"
+else:
+    page_tag = f"明标不限页数（建议 {project['page_limit']} 页）"
+tags = [f"**{project['category']}**", page_tag]
 if project.get("tech_weight"):
     tags.append(project["tech_weight"])
 st.caption(" ｜ ".join(tags))
 
 tabs = st.tabs(["① 招标解析", "② 工程量清单", "③ 目录与页数", "④ 正文生成",
-                "⑤ 资源与进度", "⑥ 暗标体检与导出", "⑦ 平台说明"])
+                "⑤ 资源与进度", "⑥ " + ("暗标体检与导出" if DARK else "格式体检与导出"), "⑦ 平台说明"])
 
 # --------------------------------------------------------------------------- #
 # ① 招标解析
@@ -256,7 +265,7 @@ with tabs[0]:
     st.caption(project.get("source_note", ""))
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("技术标页数上限", f"{project['page_limit']} 页")
+    c1.metric("技术标页数要求", f"{project['page_limit']} 页" if PAGE_LIMITED else f"不限（建议 {project['page_limit']} 页）")
     c2.metric("计划工期", project["duration"].split("（")[0])
     c3.metric("质量标准", str(project["quality"])[:12])
     c4.metric("最高投标限价", str(project.get("limit_price", "—")).split("（")[0])
@@ -278,13 +287,16 @@ with tabs[0]:
                             for r in project.get("rubric", [])])
         st.dataframe(rub[["序号", "评分项", "标准分", "对应章节"]], hide_index=True, width="stretch")
         total = sum(r["score"] for r in project.get("rubric", []))
-        st.caption(f"暗标评分项合计 **{total:g} 分**；页数分配将按各项分值权重计算。")
+        if DARK:
+            st.caption(f"暗标评分项合计 **{total:g} 分**；页数分配将按各项分值权重计算。")
+        else:
+            st.caption(f"施工组织设计评分项合计 **{total:g} 分**；页数分配按各项分值权重计算（附表章预留 1 分权重）。")
         if project.get("mark_rubric"):
-            with st.expander("明标评分项（项目班子/业绩等，不参与暗标正文配页）"):
+            with st.expander("明标评分项（项目班子/业绩等，不参与暗标正文配页）" if DARK else "项目管理机构及其他评分因素（项目管理机构6分 + 其他因素10分，不参与正文配页）"):
                 st.dataframe(pd.DataFrame(project["mark_rubric"])[["no", "item", "score", "criteria"]],
                              hide_index=True, width="stretch")
 
-    st.markdown("##### 技术暗标编制要求（对照检查表）")
+    st.markdown("##### 技术暗标编制要求（对照检查表）" if DARK else "技术标编制要求（明标对照表）")
     dark_df = pd.DataFrame(project["dark"]["rules"]).rename(columns={"k": "要求项", "v": "具体要求"})
     st.dataframe(dark_df, hide_index=True, width="stretch")
     if project["dark"].get("penalty"):
@@ -298,7 +310,7 @@ with tabs[1]:
     boq = None
     if project.get("boq"):
         boq = project["boq"]
-        st.info("当前展示：预置标的已解析的工程量清单摘要（解析自招标文件所附工程量清单 PDF）。")
+        st.info("当前展示：预置标的已解析的工程量清单摘要（解析自招标文件所附工程量清单 PDF 或 CJZ 电子清单）。")
     else:
         if "工程总承包" in project.get("category", "") or "EPC" in project.get("category", ""):
             st.info("EPC 工程总承包项目未设置工程量清单，以招标文件“发包人要求”及初步设计批复为准。可上传清单 PDF 做补充分析。")
@@ -348,13 +360,16 @@ with tabs[2]:
     st.markdown("#### 按评分分值权重分配目录与页数")
     c1, c2, c3 = st.columns([1.1, 1, 1.4])
     with c1:
-        page_limit = st.number_input("技术标页数上限（页）", min_value=20, max_value=500,
+        page_limit = st.number_input("技术标页数上限（页）" if PAGE_LIMITED else "规划页数（明标不限页数，默认建议值）",
+                                     min_value=20, max_value=500,
                                      value=int(project["page_limit"]), step=5, key=f"limit_{pid_key}")
     with c2:
         st.metric("分配后总页数", f"{fmt_pages(page_limit)} 页")
     with c3:
-        st.caption("分配口径：一级章节按评分分值占比分配；同一章内各小节平均分配。每页按约 780 字折算"
-                   "（宋体四号、固定行距 30 磅、A4 页边距 2.5/2cm 的排版条件）。")
+        st.caption(("分配口径：一级章节按评分分值占比分配；同一章内各小节平均分配。每页按约 780 字折算"
+                    "（宋体四号、固定行距 30 磅、A4 页边距 2.5/2cm 的排版条件）。") if DARK else
+                   ("分配口径：一级章节按施工组织设计评分分值占比分配（附表章预留 1 分权重）；同一章内各小节平均分配。"
+                    "明标不限页数，此处为规划篇幅，可自行调大调小；每页按约 780 字估算。"))
 
     plan = kb.build_plan(project, page_limit=page_limit)
     st.session_state[f"plan_{pid_key}"] = plan
@@ -526,42 +541,72 @@ with tabs[4]:
 # ⑥ 暗标体检与导出
 # --------------------------------------------------------------------------- #
 with tabs[5]:
-    st.markdown("#### 一、导出暗标合规 Word")
+    if DARK:
+        st.markdown("#### 一、导出暗标合规 Word")
+        export_tip = ("导出格式严格按暗标要求：A4、上2.5cm其余2cm、宋体四号、固定行距30磅、左对齐、"
+                      "首行缩进2字符、段前段后0、无页眉页脚页码、无目录。")
+        btn_label = "📄 生成暗标合规 Word"
+        dl_label = "⬇️ 下载 技术标（暗标）Word"
+        dl_name = f"{project['short']}_技术标_暗标.docx"
+        check_title = "##### 导出文件暗标自检结果"
+        part2_title = "#### 二、已有技术标暗标体检（上传 .docx）"
+        submit_label = "🔍 开始暗标体检"
+        note = ("说明：体检依据招标文件暗标编制要求实现，覆盖版式、字体、行距、缩进、页眉页脚、目录、中文标点、"
+                "身份信息和页数估算；不同招标文件的要求可能存在细微差异，请以具体招标文件为准。")
+    else:
+        st.markdown("#### 一、导出明标规范 Word（含封面、目录、页码）")
+        export_tip = ("导出格式按平台明标模板：A4、上2.54/下2.54/左3.0/右2.5cm、一级标题黑体三号、二级标题黑体四号、"
+                      "正文宋体小四、1.5倍行距、首行缩进2字符；含封面、目录域、页眉及“第X页 共Y页”页码；"
+                      "自动插入施工设备、检测仪器、劳动力、进度横道图、危大工程等表格。")
+        btn_label = "📄 生成明标规范 Word"
+        dl_label = "⬇️ 下载 技术标（明标）Word"
+        dl_name = f"{project['short']}_技术标_明标.docx"
+        check_title = "##### 导出文件格式自检结果"
+        part2_title = "#### 二、已有技术标格式体检（上传 .docx）"
+        submit_label = "🔍 开始格式体检"
+        note = ("说明：明标体检核对平台通用技术标模板（页面、黑体标题、宋体小四正文、1.5倍行距、缩进、目录、"
+                "页眉页码、封面），不检查暗标禁用词；页数为估算值，请以 Word 实际页码为准。")
+
     filled = sum(1 for ch in plan["chapters"] for u in ch["units"] if (sections.get(u["id"]) or {}).get("text"))
     total_u = sum(len(ch["units"]) for ch in plan["chapters"])
-    st.caption(f"当前已生成 {filled}/{total_u} 小节；未生成的小节导出为“本节内容待补充。”。"
-               "导出格式严格按暗标要求：A4、上2.5cm其余2cm、宋体四号、固定行距30磅、左对齐、首行缩进2字符、段前段后0、无页眉页脚页码、无目录。")
+    st.caption(f"当前已生成 {filled}/{total_u} 小节；未生成的小节导出为“本节内容待补充。”。" + export_tip)
 
     c_ex1, c_ex2 = st.columns([1, 1.2])
-    if c_ex1.button("📄 生成暗标合规 Word", type="primary", width="stretch"):
+    if c_ex1.button(btn_label, type="primary", width="stretch"):
         try:
             data = docx_export.build_docx(project, plan, sections, include_tables=True)
             st.session_state[f"docx_{pid_key}"] = data
             st.session_state[f"docx_check_{pid_key}"] = checker.check_docx(
-                data, page_limit=plan["page_limit"])
+                data, page_limit=plan["page_limit"], is_dark=DARK)
         except Exception as e:  # noqa
             st.error(f"导出失败：{e}")
 
     docx_bytes = st.session_state.get(f"docx_{pid_key}")
     if docx_bytes:
-        c_ex2.download_button("⬇️ 下载 技术标（暗标）Word", docx_bytes,
-                              file_name=f"{project['short']}_技术标_暗标.docx",
+        c_ex2.download_button(dl_label, docx_bytes, file_name=dl_name,
                               mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                               width="stretch")
 
     if docx_bytes and st.session_state.get(f"docx_check_{pid_key}"):
-        st.markdown("##### 导出文件暗标自检结果")
+        st.markdown(check_title)
         render_check_results(st.session_state[f"docx_check_{pid_key}"])
 
     st.divider()
-    st.markdown("#### 二、已有技术标暗标体检（上传 .docx）")
+    st.markdown(part2_title)
     with st.form("ext_check_form"):
         up_doc = st.file_uploader("上传已有技术标 Word（.docx）", type=["docx"], key="ext_doc")
-        c1, c2, c3 = st.columns([1.3, 1, 1])
-        comp = c1.text_input("投标人名称（可选，用于排查身份信息）", key="ext_comp")
-        person = c2.text_input("人员姓名（逗号分隔，可选）", key="ext_person")
-        plim = c3.number_input("页数上限", min_value=20, max_value=500, value=int(project["page_limit"]), step=5, key="ext_lim")
-        submitted = st.form_submit_button("🔍 开始暗标体检")
+        if DARK:
+            c1, c2, c3 = st.columns([1.3, 1, 1])
+            comp = c1.text_input("投标人名称（可选，用于排查身份信息）", key="ext_comp")
+            person = c2.text_input("人员姓名（逗号分隔，可选）", key="ext_person")
+            plim = c3.number_input("页数上限", min_value=20, max_value=500, value=int(project["page_limit"]), step=5, key="ext_lim")
+        else:
+            c1, c2 = st.columns([1.3, 1])
+            comp = c1.text_input("投标人名称（可选，用于核对）", key="ext_comp")
+            person = c2.text_input("人员姓名（逗号分隔，可选）", key="ext_person")
+            plim = int(project["page_limit"])
+        submitted = st.form_submit_button(submit_label)
+    ext_res_key = f"ext_check_res_{pid_key}"
     if submitted:
         if up_doc is None:
             st.warning("请先上传 .docx 文件。")
@@ -570,16 +615,15 @@ with tabs[5]:
                 res = checker.check_docx(up_doc.getvalue(),
                                          company_names=[comp] if comp.strip() else [],
                                          person_names=[p.strip() for p in re.split(r"[,，、;；]", person) if p.strip()],
-                                         page_limit=plim)
-                st.session_state["ext_check_res"] = res
+                                         page_limit=plim, is_dark=DARK)
+                st.session_state[ext_res_key] = res
             except Exception as e:  # noqa
                 st.error(f"体检失败：{e}")
 
-    if st.session_state.get("ext_check_res"):
+    if st.session_state.get(ext_res_key):
         st.markdown("##### 体检结果")
-        render_check_results(st.session_state["ext_check_res"])
-        st.caption("说明：体检依据两套真实招标文件的暗标编制要求实现，覆盖版式、字体、行距、缩进、页眉页脚、目录、中文标点、身份信息和页数估算；"
-                   "不同招标文件的要求可能存在细微差异，请以具体招标文件为准。")
+        render_check_results(st.session_state[ext_res_key])
+        st.caption(note)
 
 # --------------------------------------------------------------------------- #
 # ⑦ 平台说明
@@ -588,16 +632,16 @@ with tabs[6]:
     st.markdown("#### 平台定位与工作流")
     st.markdown("""
 本平台把《AI 应用成果征集表——技术标编制及施工方案审核应用》中的 7 步人工编制流程，拆成可执行的模块，
-并把两份真实招标文件（河北金融学院学生宿舍一标段、河北交通职业技术学院二标段）的评分办法、暗标编制要求、工程量清单内置为“知识底座”。
+并把三套真实招标文件（河北金融学院学生宿舍一标段·暗标、河北交通职业技术学院二标段·EPC暗标、广元市启明星危险废物渣场地下水污染综合防治工程·明标）的评分办法、编制要求、工程量清单与样本目录内置为“知识底座”。
 """)
     flow = pd.DataFrame([
-        ("1. 导入招标文件、工程量清单，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单：自动识别页数限制、暗标规则、评分项、清单项并结构化展示"),
+        ("1. 导入招标文件、工程量清单，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单：自动识别页数限制、暗标/明标规则、评分项、清单项并结构化展示"),
         ("2. 依据评审项生成目录，按分值分配页数", "③ 目录与页数：按评分分值占比自动配页、折算目标字数，逐章展开二级目录"),
-        ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑤ 资源与进度：按建筑面积/单体数自动折算 4 张资源表、危大工程清单、进度横道图、目标分解表"),
+        ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑤ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
         ("4. 按目录分块生成标书正文，人工审核微调", "④ 正文生成：逐小节调用大模型 API 生成，或离线要点草稿；支持在线编辑"),
         ("5. 大篇幅标书扩展三、四级目录分块生成", "④ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
-        ("6. 暗标格式与内容一致性质检", "⑥ 暗标体检：14 项检查（字体/字号/行距/缩进/页眉页脚/目录/标点/身份信息/页数估算等）"),
-        ("7. 导出合规技术标", "⑥ 导出：一键生成暗标合规 Word（宋体四号、固定行距30磅、首行缩进2字符、无页眉页脚页码）"),
+        ("6. 暗标格式与内容一致性质检", "⑥ 体检：暗标 14 项暗标合规检查；明标核对通用模板格式、封面、目录、页眉页码与完整性"),
+        ("7. 导出合规技术标", "⑥ 导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word"),
     ], columns=["原成果流程", "平台对应模块"])
     st.dataframe(flow, hide_index=True, width="stretch")
 
@@ -607,15 +651,16 @@ with tabs[6]:
         st.markdown(f"""
 - **预置标的 1**：河北金融学院学生宿舍建设项目工程施工一标段（施工总承包，暗标 80 分，页数 ≤150 页，含 1546 条工程量清单项）
 - **预置标的 2**：河北交通职业技术学院栾城校区 5#学生宿舍、1#食堂建设项目工程总承包（二标段）（EPC，暗标 100 分，页数 ≤100 页）
-- **知识库**：{len(kb.KNOWLEDGE.get('entries', []))} 类章节写作要点 + 两套样本标书的二级/三级目录结构
-- **资源模板**：{len(kb.TEMPLATES.get('mech', []))} 项施工机械、{len(kb.TEMPLATES.get('instruments', []))} 项试验检测仪器、{len(kb.TEMPLATES.get('labor', []))} 个工种劳动力计划、{len(kb.TEMPLATES.get('hazards', []))} 项危大工程
+- **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（施工总承包·**明标**，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板）
+- **知识库**：{len(kb.KNOWLEDGE.get('entries', []))} 类章节写作要点 + 三套样本标书的二级目录结构
+- **资源模板**：房建及环境修复两套（施工机械 {len(kb.TEMPLATES.get('mech', []))}+{len(kb.TEMPLATES.get('env_mech', []))} 项、试验检测仪器 {len(kb.TEMPLATES.get('instruments', []))}+{len(kb.TEMPLATES.get('env_instruments', []))} 项、劳动力工种 {len(kb.TEMPLATES.get('labor', []))}+{len(kb.TEMPLATES.get('env_labor', []))} 个、危大工程 {len(kb.TEMPLATES.get('hazards', []))}+{len(kb.TEMPLATES.get('env_hazards', []))} 项）
 """)
     with col2:
         st.markdown("""
 - **技术架构**：Streamlit + Python；`pymupdf` 解析 PDF、`python-docx` 读写 Word；大模型走 OpenAI 兼容接口（火山方舟 / DeepSeek / 通义千问 / 智谱等）
 - **隐私**：API Key 只保存在当前浏览器会话；不上传、不写日志、不写入仓库
 - **部署**：代码在 GitHub，Streamlit Community Cloud 一键部署（main 分支 / `app.py`）
-- **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准
+- **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准；明标导出模板可按招标文件“投标文件格式”自行调整
 """)
 
     with st.expander("大模型 API 配置示例（火山方舟 / DeepSeek）"):
@@ -633,4 +678,4 @@ API Key : 在 DeepSeek 开放平台获取
 Base URL: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.0 · 依据两套真实招标文件整理 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.1 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 仅用于内部技术标编制辅助")
