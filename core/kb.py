@@ -28,19 +28,36 @@ def _load(name: str):
 def _load_optional(name: str):
     """读取增量数据文件（不存在时返回 None）。
 
-    同时支持 ``<name>.gz.b64``（gzip + base64 压缩存储，减小仓库体积）：
-    明文 json 优先；只有压缩版时自动解压读取。
+    同时支持压缩存储（减小仓库体积）：
+
+        1. ``<name>`` 明文 JSON（本地开发优先）；
+        2. ``<name>.gz.b64`` gzip + base64 压缩文件；
+        3. ``packed/<name>.gz.b64.001`` 等分片（按文件名排序拼接后解压）。
     """
     path = os.path.join(DATA_DIR, name)
     if os.path.exists(path):
         return _load(name)
     packed = path + ".gz.b64"
+    raw = None
     if os.path.exists(packed):
+        with open(packed, "rb") as f:
+            raw = f.read()
+    else:
+        frag_dir = os.path.join(DATA_DIR, "packed")
+        prefix = name + ".gz.b64."
+        if os.path.isdir(frag_dir):
+            frags = sorted(f for f in os.listdir(frag_dir) if f.startswith(prefix))
+            if frags:
+                buf = []
+                for fn in frags:
+                    with open(os.path.join(frag_dir, fn), "rb") as f:
+                        buf.append(f.read())
+                raw = b"".join(buf)
+    if raw:
         import base64
         import gzip
-        with open(packed, "rb") as f:
-            raw = gzip.decompress(base64.b64decode(f.read()))
-        return json.loads(raw.decode("utf-8"))
+        raw = b"".join(raw.split())
+        return json.loads(gzip.decompress(base64.b64decode(raw)).decode("utf-8"))
     return None
 
 
