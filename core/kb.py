@@ -78,7 +78,11 @@ if _qmx_hints:
 def get_project(pid: str):
     for p in PROJECTS:
         if p["id"] == pid:
-            return p
+            out = dict(p)
+            preset = _load_optional(f"drawings_{pid}.json")
+            if preset is not None:
+                out["drawings"] = preset
+            return out
     return None
 
 

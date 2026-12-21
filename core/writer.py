@@ -66,6 +66,14 @@ def build_messages(project: dict, chapter: dict, unit: dict, target_chars: int =
             f"【所属章节】{chapter.get('no')}{chapter.get('title')}（本章分配 {chapter.get('pages')} 页）\n{_criteria_text(chapter, project)}",
             f"【本节标题】{unit.get('num')}{unit.get('title')}",
             f"【本节目标篇幅】约 {target} 字（正文不少于 {int(target * 0.75)} 字）"]
+    if project.get("drawings"):
+        try:
+            from core import drawings as _drawings
+            dctx = _drawings.drawing_context(project, unit.get("title", ""), chapter.get("title", ""))
+            if dctx:
+                user.append("【图纸分析要点】（来自施工图解析，请优先引用其中的结构形式、材料等级、尺寸做法等参数，数据不得与图纸矛盾）\n" + dctx)
+        except Exception:
+            pass
     if hint:
         lines = "\n".join(f"{i + 1}.{h}" for i, h in enumerate(hint))
         user.append(f"【建议子结构】（可结合内容适当增删）\n{lines}")
@@ -151,7 +159,7 @@ def generate_section(project: dict, chapter: dict, unit: dict, cfg: dict = None)
         msgs = build_messages(project, chapter, unit)
         text = chat(cfg["base_url"], cfg["api_key"], cfg["model"], msgs,
                     temperature=float(cfg.get("temperature", 0.6)),
-                    max_tokens=int(cfg.get("max_tokens", 4096)))
+                    max_tokens=int(cfg.get("max_tokens", 8192)))
         return clean_text(text, drop_title=f"{unit.get('num', '')}{unit.get('title', '')}"), "llm"
     return offline_text(project, chapter, unit), "offline"
 
