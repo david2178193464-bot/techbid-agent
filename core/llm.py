@@ -13,7 +13,7 @@ PROVIDERS = {
 
 # 可重试的 HTTP 状态码：限流 / 服务端临时故障 / 网关超时
 _RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 524}
-_MAX_RETRY = 4
+_MAX_RETRY = 2
 
 
 def _parse_err(r) -> str:
@@ -27,7 +27,7 @@ def _parse_err(r) -> str:
 
 
 def chat(base_url: str, api_key: str, model: str, messages: list, temperature: float = 0.5,
-         max_tokens: int = 8192, timeout: int = 300) -> str:
+         max_tokens: int = 8192, timeout: int = 120) -> str:
     """调用 /chat/completions，返回文本内容；带 429/5xx/网络错误自动退避重试；失败抛出 RuntimeError。"""
     if not base_url or not api_key or not model:
         raise RuntimeError("请先填写 API Base URL、API Key 和模型名称")

@@ -13,7 +13,28 @@ import threading
 import time
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-USER_DIR = os.environ.get("TECHBID_USER_DATA") or os.path.join(BASE_DIR, "userdata")
+
+
+def _resolve_user_dir() -> str:
+    """选择可写的持久化目录：环境变量 > 项目 userdata（可写时） > 系统临时目录。"""
+    env = os.environ.get("TECHBID_USER_DATA")
+    if env:
+        return env
+    for cand in (os.path.join(BASE_DIR, "userdata"),
+                 os.path.join(tempfile.gettempdir(), "techbid_userdata")):
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, ".write_test")
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write("ok")
+            os.remove(probe)
+            return cand
+        except Exception:
+            continue
+    return os.path.join(tempfile.gettempdir(), "techbid_userdata")
+
+
+USER_DIR = _resolve_user_dir()
 
 _LOCK = threading.RLock()
 
