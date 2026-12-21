@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""技术标正文生成：大模型写作 / 离线要点草稿。"""
+"""技术标正文生成：调用大模型写作（未配置接口时不允许生成）。"""
 import re
 
 from core.llm import chat
@@ -153,15 +153,19 @@ def offline_text(project: dict, chapter: dict, unit: dict) -> str:
 
 
 def generate_section(project: dict, chapter: dict, unit: dict, cfg: dict = None) -> tuple:
-    """生成单个小节正文。返回 (text, source)，source ∈ {"llm", "offline"}。"""
+    """生成单个小节正文。返回 (text, source)，source ∈ {"llm"}。
+
+    未配置接口（接口地址 / 模型名称 / 接口密钥任一缺失）时直接抛出异常，
+    不再回退到离线要点草稿。
+    """
     cfg = cfg or {}
-    if cfg.get("api_key") and cfg.get("base_url") and cfg.get("model"):
-        msgs = build_messages(project, chapter, unit)
-        text = chat(cfg["base_url"], cfg["api_key"], cfg["model"], msgs,
-                    temperature=float(cfg.get("temperature", 0.6)),
-                    max_tokens=int(cfg.get("max_tokens", 8192)))
-        return clean_text(text, drop_title=f"{unit.get('num', '')}{unit.get('title', '')}"), "llm"
-    return offline_text(project, chapter, unit), "offline"
+    if not (cfg.get("api_key") and cfg.get("base_url") and cfg.get("model")):
+        raise RuntimeError("未配置大模型接口（接口地址、模型名称、接口密钥），不能生成小节正文")
+    msgs = build_messages(project, chapter, unit)
+    text = chat(cfg["base_url"], cfg["api_key"], cfg["model"], msgs,
+                temperature=float(cfg.get("temperature", 0.6)),
+                max_tokens=int(cfg.get("max_tokens", 8192)))
+    return clean_text(text, drop_title=f"{unit.get('num', '')}{unit.get('title', '')}"), "llm"
 
 
 def estimate_chars(text: str) -> int:

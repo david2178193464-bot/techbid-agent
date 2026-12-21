@@ -45,7 +45,7 @@ def _dir():
 
 
 def _path(name: str) -> str:
-    safe = "".join(c for c in name if c.isalnum() or c in "-_")
+    safe = "".join(c for c in name if c.isalnum() or c in "-_ .")
     return os.path.join(_dir(), safe)
 
 
@@ -115,8 +115,42 @@ def save_all_sections(pid: str, sections: dict) -> bool:
 
 
 def clear_sections(pid: str) -> bool:
+    """删除指定项目的分节断点缓存文件（不存在也视为成功）。"""
     with _LOCK:
-        return save_json(_sections_file(pid), {"sections": {}, "updated": int(time.time())})
+        path = _path(_sections_file(pid))
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            return True
+        except OSError:
+            return False
+
+
+def list_section_projects() -> list:
+    """列出本地已有分节断点缓存的项目 id。"""
+    out = []
+    try:
+        for name in os.listdir(_dir()):
+            if name.startswith("sections_") and name.endswith(".json"):
+                out.append(name[len("sections_"):-len(".json")])
+    except Exception:
+        pass
+    return out
+
+
+def clear_all_sections() -> int:
+    """删除本地所有项目的分节断点缓存，返回删除的文件数。"""
+    n = 0
+    with _LOCK:
+        for pid in list_section_projects():
+            path = _path(_sections_file(pid))
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+                    n += 1
+            except OSError:
+                pass
+    return n
 
 
 def merge_sections(session_sections: dict, disk_sections: dict) -> bool:
