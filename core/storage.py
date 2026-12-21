@@ -45,7 +45,7 @@ def _dir():
 
 
 def _path(name: str) -> str:
-    safe = "".join(c for c in name if c.isalnum() or c in "-_ .")
+    safe = "".join(c for c in name if c.isalnum() or c in "-_.")
     return os.path.join(_dir(), safe)
 
 
