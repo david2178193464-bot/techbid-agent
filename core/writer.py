@@ -15,6 +15,22 @@ SYSTEM_PROMPT = """你是一名具有20年经验的房屋建筑工程技术标�
 6. 不得输出本节标题，直接从正文第一段开始写；
 7. 不得编造具体规范编号；不能确定编号时写规范名称即可。"""
 
+OPEN_PROMPT = """你是一名具有20年经验的工程施工技术标（明标）编制专家，熟悉四川省房屋建筑和市政工程综合评估法评审规则，以及危险废物渣场治理、污染土壤异位修复、地下水抽出处理等环保工程的施工工艺与管理要求。
+
+写作规范：
+1. 只输出正文内容，不输出任何说明、前言、结语或Markdown标记（#、*、-、>`等）；
+2. 语言正式、专业、具体，紧扣本工程的治理内容、工程量、240日历天工期、质量目标和现场环境条件，措施要可操作、可检查、有量化指标，避免空话套话；
+3. 结构层次使用“（1）……”“（2）……”，必要时用“①”“②”细分；每个分条先写观点再写做法；
+4. 全部使用中文标点（，。；：、（）），数字、单位、规范编号可用半角；
+5. 本项目为明标（不采用暗标评审）：可用“我公司”“项目部”“施工单位”“本工程”等表述，但不得编造具体企业名称、商标、品牌或人员姓名；
+6. 不得输出本节标题，直接从正文第一段开始写；
+7. 不得编造具体规范编号；不能确定编号时写规范名称即可；
+8. 涉及数据时优先采用工程概况和写作要点中给出的工程量，不要自行编造相互矛盾的数值。"""
+
+
+def system_prompt(project: dict) -> str:
+    return SYSTEM_PROMPT if project.get("is_dark", True) else OPEN_PROMPT
+
 
 def overview_text(project: dict) -> str:
     parts = [
@@ -26,7 +42,10 @@ def overview_text(project: dict) -> str:
         f"承包范围：{project.get('scope', '')}",
     ]
     if project.get("page_limit"):
-        parts.append(f"技术标页数要求：不超过{project['page_limit']}页（暗标，不得出现投标人身份信息）")
+        if project.get("is_dark", True):
+            parts.append(f"技术标页数要求：不超过{project['page_limit']}页（暗标，不得出现投标人身份信息）")
+        else:
+            parts.append(f"技术标页数要求：招标文件未设页数上限（明标），平台建议按约{project['page_limit']}页控制")
     return "\n".join(p for p in parts if p.split("：", 1)[-1])
 
 
@@ -56,9 +75,12 @@ def build_messages(project: dict, chapter: dict, unit: dict, target_chars: int =
     extra = []
     if "表" in str(unit.get("title", "")):
         extra.append("本节如涉及表格，正文只需说明配备原则、数量与管理要求，表格由平台自动插入，不要自行绘制表格。")
-    user.append("【输出要求】直接输出本节正文，使用“（1）”“（2）”分条，分段空行分隔；不要输出标题；不要使用Markdown；不要出现任何企业名称、品牌或人员姓名。"
-                + ("" if not extra else "\n" + "\n".join(extra)))
-    return [{"role": "system", "content": SYSTEM_PROMPT},
+    if project.get("is_dark", True):
+        tail = "【输出要求】直接输出本节正文，使用“（1）”“（2）”分条，分段空行分隔；不要输出标题；不要使用Markdown；不要出现任何企业名称、品牌或人员姓名。"
+    else:
+        tail = "【输出要求】直接输出本节正文，使用“（1）”“（2）”分条，分段空行分隔；不要输出标题；不要使用Markdown；本项目为明标，可按通用技术标规范表述（不编造具体企业名称与人员姓名）。"
+    user.append(tail + ("" if not extra else "\n" + "\n".join(extra)))
+    return [{"role": "system", "content": system_prompt(project)},
             {"role": "user", "content": "\n\n".join(user)}]
 
 
@@ -103,7 +125,10 @@ def offline_text(project: dict, chapter: dict, unit: dict) -> str:
     hint = unit.get("hint") or []
     area = project.get("area_m2")
     lead = f"{title}是{chapter_title}的重要内容。"
-    if area:
+    if project.get("tables_profile") == "environmental":
+        lead += (f"本工程{project.get('scale', '').split('；')[0]}，"
+                 f"计划工期{project.get('duration', '')}，质量目标为{project.get('quality', '')}。")
+    elif area:
         lead += (f"本工程{project.get('scale', '').split('；')[0]}，总建筑面积约{area}平方米，"
                  f"计划工期{project.get('duration', '')}，质量目标为{project.get('quality', '')}。")
     else:

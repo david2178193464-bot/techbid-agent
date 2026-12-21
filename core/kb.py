@@ -25,10 +25,54 @@ def _load(name: str):
         return json.load(f)
 
 
-PROJECTS = _load("projects.json")["projects"]
-KNOWLEDGE = _load("knowledge.json")
-TEMPLATES = _load("resource_templates.json")
-OUTLINE_HINTS = _load("outline_hints.json")
+def _load_optional(name: str):
+    """读取增量数据文件（不存在时返回 None）。"""
+    path = os.path.join(DATA_DIR, name)
+    if not os.path.exists(path):
+        return None
+    return _load(name)
+
+
+def _merge_projects(base: list, extra) -> list:
+    if not extra:
+        return base
+    items = extra if isinstance(extra, list) else [extra]
+    ids = {p.get("id") for p in base}
+    return base + [p for p in items if p.get("id") not in ids]
+
+
+def _merge_knowledge(base: dict, extra) -> dict:
+    if not extra:
+        return base
+    out = dict(base)
+    entries = list(base.get("entries", []))
+    seen = {tuple(e.get("keys", [])) for e in entries}
+    for e in extra.get("entries", []):
+        key = tuple(e.get("keys", []))
+        if key not in seen:
+            seen.add(key)
+            entries.append(e)
+    out["entries"] = entries
+    return out
+
+
+def _merge_templates(base: dict, extra) -> dict:
+    if not extra:
+        return base
+    out = dict(base)
+    for k, v in extra.items():
+        out.setdefault(k, v)
+    return out
+
+
+PROJECTS = _merge_projects(_load("projects.json")["projects"], _load_optional("projects_qmx.json"))
+KNOWLEDGE = _merge_knowledge(_load("knowledge.json"), _load_optional("knowledge_environmental.json"))
+TEMPLATES = _merge_templates(_load("resource_templates.json"), _load_optional("resource_templates_environmental.json"))
+OUTLINE_HINTS = dict(_load("outline_hints.json"))
+_qmx_hints = _load_optional("outline_hints_qmx.json")
+if _qmx_hints:
+    for _k, _v in _qmx_hints.items():
+        OUTLINE_HINTS.setdefault(_k, _v)
 
 
 def get_project(pid: str):
@@ -36,6 +80,16 @@ def get_project(pid: str):
         if p["id"] == pid:
             return p
     return None
+
+
+def is_dark(project: dict) -> bool:
+    """是否技术暗标项目（缺省按暗标处理，兼容旧数据）。"""
+    return bool(project.get("is_dark", True))
+
+
+def is_page_limited(project: dict) -> bool:
+    """招标文件是否规定技术标页数上限（明标项目一般不限页数）。"""
+    return bool(project.get("page_limited", True))
 
 
 def list_projects():
