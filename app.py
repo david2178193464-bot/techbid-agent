@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """技术标智能编制平台（Streamlit）。
 
-功能：招标要求解析 → 工程量清单解析 → 评分权重目录/页数分配 → 正文生成（大模型/离线草稿）
+功能：招标要求解析 → 工程量清单解析 → 评分权重目录/页数分配 → 正文生成（必须配置大模型接口）
 → 人材机/进度横道图/危大工程表 → 暗标合规 Word 导出 → 暗标体检。
 """
 import copy
@@ -30,11 +30,75 @@ import core.writer as writer
 
 st.set_page_config(page_title="技术标智能编制平台", page_icon="📑", layout="wide")
 
+# 界面中文化：替换 Streamlit 文件上传组件的内置英文文案（Upload / Drag and drop / per file）
+st.markdown("""
+<style>
+[data-testid="stFileUploaderDropzoneInstructions"] > div { display: none !important; }
+[data-testid="stFileUploaderDropzoneInstructions"]::after {
+    content: "将文件拖拽到此处，或点击右侧“选择文件”按钮";
+    font-size: 0.875rem;
+    color: #4b5563;
+    line-height: 1.5;
+}
+[data-testid="stFileUploaderDropzone"] button { font-size: 0 !important; }
+[data-testid="stFileUploaderDropzone"] button::after {
+    content: "选择文件";
+    font-size: 0.875rem !important;
+    font-family: inherit;
+    font-weight: 500;
+}
+</style>
+""", unsafe_allow_html=True)
+
 # --------------------------------------------------------------------------- #
 # 基础工具
 # --------------------------------------------------------------------------- #
 STATUS_ICON = {"pass": "✅ 通过", "warn": "⚠️ 警告", "fail": "❌ 不通过"}
 _GH_LOCK = threading.Lock()
+
+
+def cleanup_project_cache(pid_to_clear: str, cfg: dict = None, drop_session: bool = True) -> dict:
+    """清理指定项目的分节断点缓存（本地 userdata + GitHub 云端）。"""
+    res = {"local": False, "cloud": False, "note": ""}
+    try:
+        res["local"] = bool(storage.clear_sections(pid_to_clear))
+    except Exception as e:  # noqa
+        res["note"] = f"本地清理失败：{e}"
+    if cfg and cfg.get("on") and cfg.get("repo") and cfg.get("token"):
+        try:
+            with _GH_LOCK:
+                gh_backup.delete_sections(cfg, f"progress/sections_{pid_to_clear}.json")
+            res["cloud"] = True
+        except Exception as e:  # noqa
+            res["note"] = (res["note"] + "；" if res["note"] else "") + f"云端清理失败：{e}"
+    if drop_session:
+        _secs = st.session_state.get("sections")
+        if isinstance(_secs, dict):
+            _secs.pop(pid_to_clear, None)
+        for _k in list(st.session_state.keys()):
+            if str(_k).startswith(f"ta_{pid_to_clear}_"):
+                st.session_state.pop(_k, None)
+    return res
+
+
+def cleanup_all_cache(cfg: dict = None) -> dict:
+    """清理所有项目的分节断点缓存（本地 + 云端）。"""
+    res = {"local_n": 0, "cloud_paths": [], "note": ""}
+    try:
+        res["local_n"] = storage.clear_all_sections()
+    except Exception as e:  # noqa
+        res["note"] = f"本地清理失败：{e}"
+    if cfg and cfg.get("on") and cfg.get("repo") and cfg.get("token"):
+        try:
+            with _GH_LOCK:
+                res["cloud_paths"] = gh_backup.cleanup_all_sections(cfg)
+        except Exception as e:  # noqa
+            res["note"] = (res["note"] + "；" if res["note"] else "") + f"云端清理失败：{e}"
+    st.session_state["sections"] = {}
+    for _k in list(st.session_state.keys()):
+        if str(_k).startswith("ta_"):
+            st.session_state.pop(_k, None)
+    return res
 
 
 def fmt_pages(x):
@@ -182,6 +246,12 @@ def render_custom_setup():
         st.text(parsed.get("dark_snippet") or "未识别到“技术暗标编制”段落。按承包类型处理：暗标按 A4、宋体四号、固定行距30磅、左对齐、首行缩进2字符、无页眉页脚页码、不设目录、不出现身份信息执行；明标按封面+目录+宋体小四+1.5倍行距+页码的通用格式执行。")
 
     if st.button("💾 保存为当前自定义项目", type="primary"):
+        # 新建/替换自定义项目时，清理上一个自定义项目的本地与云端分节缓存
+        if st.session_state.get("custom_project") is not None:
+            cleanup_project_cache("custom", globals().get("gh_cfg"), drop_session=True)
+            for _k in ("gen_queue_custom", "gen_target_custom", "gen_summary_custom", "gen_err_custom",
+                       "docx_custom", "docx_check_custom", "dw_ai_show_custom"):
+                st.session_state.pop(_k, None)
         rubric = []
         for _, row in edited_rub.iterrows():
             if not str(row.get("item", "")).strip():
@@ -214,17 +284,18 @@ with st.sidebar:
     pid = options[sel_label]
 
     st.divider()
-    with st.expander("⚙️ 大模型 API 设置（可选）", expanded=False):
+    with st.expander("⚙️ 大模型接口设置（生成正文必填）", expanded=False):
         prov = st.selectbox("模型服务商", list(llm.PROVIDERS.keys()), key="prov")
         d = llm.PROVIDERS[prov]
-        st.text_input("API Base URL", value=d["base_url"], key=f"base_{prov}")
-        st.text_input("模型名称 / 接入点 ID", value=d["model"], key=f"model_{prov}")
-        st.text_input("API Key", type="password", key="api_key",
+        st.text_input("接口地址", value=d["base_url"], key=f"base_{prov}")
+        st.text_input("模型名称 / 接入点编号", value=d["model"], key=f"model_{prov}")
+        st.text_input("接口密钥", type="password", key="api_key",
                       help="仅保存在当前浏览器会话中，不会写入仓库或服务器。")
-        st.slider("温度 temperature", 0.0, 1.0, 0.6, 0.05, key="temperature")
-        st.caption("不配置 API Key 时，平台使用内置要点库生成“离线要点草稿”，目录、配页、表格、暗标导出与体检功能不受影响。")
+        st.slider("生成温度（数值越低越严谨）", 0.0, 1.0, 0.6, 0.05, key="temperature")
+        st.caption("未填写接口密钥时不能生成小节正文；目录、配页、资源表、导出与体检功能不受影响。")
     with st.expander("☁️ 断点云备份（可选 · GitHub 私有仓库）", expanded=False):
-        st.caption("Streamlit 云端容器重启、休眠或重新部署会清空服务器上的断点文件。启用后：每生成 1 节自动上传 GitHub，重新打开页面自动恢复；不启用也不影响本地断点续跑。")
+        st.caption("分节断点只是临时缓存：生成时逐节上传 GitHub 以便中断续跑；完整导出 Word 成功后默认自动删除对应云端文件，"
+                   "7 天前未更新的过期断点也会自动清理，不会长期占用仓库。")
         try:
             _gh_sec = dict(st.secrets.get("github", {}))
         except Exception:
@@ -233,23 +304,41 @@ with st.sidebar:
             st.session_state["gh_repo"] = _gh_sec.get("repo", "")
         if "gh_branch" not in st.session_state:
             st.session_state["gh_branch"] = _gh_sec.get("branch", "main")
-        gh_on = st.checkbox("启用 GitHub 云端断点备份", key="gh_on")
-        gh_repo = st.text_input("备份仓库（owner/repo，必须为私有仓库）", key="gh_repo",
-                                placeholder="yourname/techbid-progress")
+        gh_on = st.checkbox("启用云端断点备份", key="gh_on")
+        gh_repo = st.text_input("备份仓库（所有者/仓库名，必须为私有仓库）", key="gh_repo",
+                                placeholder="填写：你的用户名/仓库名")
         gh_branch = st.text_input("分支", key="gh_branch")
-        st.text_input("GitHub Token（仅存当前会话，不落盘）", type="password", key="gh_token",
-                      help="Fine-grained token：仅授予备份私有仓库的 Contents 读写权限")
+        st.text_input("访问令牌（仅存当前会话，不落盘）", type="password", key="gh_token",
+                      help="细粒度访问令牌：仅授予备份私有仓库的“内容”读写权限")
         _gh_token = (st.session_state.get("gh_token") or _gh_sec.get("token", "")).strip()
         _gh_danger = (gh_repo.strip().lower().rstrip("/") == "david2178193464-bot/techbid-agent"
                       and gh_branch.strip() in ("main", "master"))
         if _gh_danger:
-            st.warning("不要备份到主站仓库 main 分支：推送会触发 Streamlit 重新部署并清空会话断点。请新建私有仓库（如 techbid-progress）。")
+            st.warning("不要备份到主站仓库的主分支：推送会触发 Streamlit 重新部署并清空会话断点。请新建一个独立的私有仓库。")
         if gh_on and (not gh_repo.strip() or not _gh_token):
-            st.caption("已勾选启用，但还缺少仓库或 Token。")
-    gh_cfg = {"on": bool(gh_on and not _gh_danger), "repo": gh_repo.strip(),
-              "branch": (gh_branch.strip() or "main"), "token": _gh_token}
+            st.caption("已勾选启用，但还缺少仓库或访问令牌。")
+        gh_cfg = {"on": bool(gh_on and not _gh_danger), "repo": gh_repo.strip(),
+                  "branch": (gh_branch.strip() or "main"), "token": _gh_token}
+        gh_enabled = bool(gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"])
+        if gh_enabled:
+            if st.button("🧹 立即清理 7 天前过期云端缓存", key="gh_stale_btn"):
+                try:
+                    _rm = gh_backup.cleanup_stale_sections(gh_cfg, max_age_days=7)
+                    st.success(f"已清理 {len(_rm)} 个过期云端断点文件。" if _rm else "没有超过 7 天未更新的云端断点。")
+                except Exception as e:  # noqa
+                    st.error(f"清理失败：{e}")
+    if gh_enabled and not st.session_state.get("_gh_stale_checked"):
+        st.session_state["_gh_stale_checked"] = True
+        try:
+            _rm_auto = gh_backup.cleanup_stale_sections(gh_cfg, max_age_days=7)
+            if _rm_auto:
+                st.session_state["_gh_cleanup_note"] = f"已自动清理 {len(_rm_auto)} 个 7 天前过期云端断点"
+        except Exception as e:  # noqa
+            st.session_state["_gh_cleanup_note"] = "过期缓存自动清理未完成：" + str(e)[:120]
+    if st.session_state.get("_gh_cleanup_note"):
+        st.caption("🧹 " + str(st.session_state["_gh_cleanup_note"]))
     st.divider()
-    st.caption("数据来源：三套真实招标文件——河北金融学院学生宿舍一标段（施工总承包·暗标）、河北交通职业技术学院二标段（EPC·暗标）、广元市启明星危险废物渣场地下水污染综合防治工程（施工总承包·明标）的评分办法、编制要求与工程量清单。")
+    st.caption("数据来源：三套真实招标文件——河北金融学院学生宿舍一标段（施工总承包·暗标）、河北交通职业技术学院二标段（工程总承包·暗标）、广元市启明星危险废物渣场地下水污染综合防治工程（施工总承包·明标）的评分办法、编制要求与工程量清单。")
 
 # --------------------------------------------------------------------------- #
 # 读取当前项目
@@ -699,13 +788,13 @@ with t_gen:
     m1.metric("已生成小节", f"{done_u} / {total_u}")
     m2.metric("正文字数（估算）", f"{total_chars:,}")
     m3.metric("折合页数（估算）", f"{est_pages:.1f} / {plan['page_limit']:g}")
-    m4.metric("生成模式", f"大模型 · {cfg['model']}" if llm_on else "离线要点草稿")
+    m4.metric("生成模式", f"大模型 · {cfg['model']}" if llm_on else "未配置接口（不可生成）")
 
     if not llm_on:
-        st.info("未配置大模型 API Key：将使用内置要点库生成“离线要点草稿”（结构完整、要点齐全，文字较简略）。"
-                "在左侧「⚙️ 大模型 API 设置」填入 API Key 后，可按招标评分标准生成完整正文。")
+        st.error("尚未配置大模型接口，不能生成小节正文。请先在左侧「⚙️ 大模型接口设置」填写接口地址、模型名称和接口密钥；"
+                 "目录、配页、资源表、导出与体检功能仍可使用。")
     else:
-        st.success(f"已配置大模型：{cfg['provider']} / {cfg['model']}（API Key 仅存于当前会话）")
+        st.success(f"已配置大模型：{cfg['provider']} / {cfg['model']}（接口密钥仅存于当前会话）")
 
     if st.session_state.get(f"gh_err_{pid_key}"):
         st.warning("GitHub 云备份提示：" + str(st.session_state.get(f"gh_err_{pid_key}"))[:240])
@@ -733,7 +822,7 @@ with t_gen:
 
     pending_labels = [lab for lab, (_, u) in zip(labels, all_units) if not (sections.get(u["id"]) or {}).get("text")]
     queue = [i for i in (st.session_state.get(queue_key) or [])
-             if i in unit_by_id and not (sections.get(i) or {}).get("text")]
+             if i in unit_by_id and not (sections.get(i) or {}).get("text")] if llm_on else []
     st.session_state[queue_key] = queue
     running = bool(queue)
 
@@ -744,13 +833,11 @@ with t_gen:
     with c_btn:
         st.write("")
         st.write("")
-        go_sel = st.button("🚀 生成所选小节", width="stretch", disabled=running)
+        go_sel = st.button("🚀 生成所选小节", width="stretch", disabled=running or not llm_on)
         go_all = st.button(f"▶️ 继续生成剩余（{len(pending_labels)} 节）", type="primary", width="stretch",
-                           disabled=(not pending_labels) or running)
+                           disabled=(not pending_labels) or running or not llm_on)
     st.caption("防断线机制：每批只生成 3 节并立即落盘，然后自动续下一批直到队列完成；已完成的小节不会重复生成。"
-               "生成期间请勿关闭页面；若断线/刷新，重新打开后只补剩余小节。")
-
-    gh_enabled = bool(gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"])
+               "生成期间请勿关闭页面；若断线/刷新，重新打开后只补剩余小节。完整导出 Word 后默认自动清理断点缓存。")
 
     def cloud_push_now():
         """把当前磁盘断点上传 GitHub；返回错误字符串或 None（供工作线程直接调用）。"""
@@ -764,8 +851,8 @@ with t_gen:
         except Exception as e:  # noqa
             return str(e)
 
-    BATCH_SIZE = 3 if llm_on else 12
-    BATCH_SECONDS = 240 if llm_on else 90
+    BATCH_SIZE = 3
+    BATCH_SECONDS = 240
 
     def run_batch(todo):
         """生成一小批（≤BATCH_SIZE 节），每节完成即写盘；返回 (完成数, 错误列表)。"""
@@ -776,10 +863,9 @@ with t_gen:
 
         def one(ch, u):
             last_err = None
-            attempts = 2 if llm_on else 1
-            for attempt in range(attempts):
+            for attempt in range(2):
                 try:
-                    text, src = writer.generate_section(project, ch, u, cfg if llm_on else None)
+                    text, src = writer.generate_section(project, ch, u, cfg)
                     if text and text.strip():
                         if not storage.save_section(pid_key, u["id"], text, src):
                             raise RuntimeError("断点写入磁盘失败（存储目录不可写）")
@@ -787,11 +873,11 @@ with t_gen:
                     last_err = RuntimeError("模型返回空内容")
                 except Exception as e:  # noqa
                     last_err = e
-                if attempt + 1 < attempts:
+                if attempt + 1 < 2:
                     time.sleep(min(3 * (attempt + 1), 8))
             raise last_err if last_err else RuntimeError("生成失败")
 
-        ex = ThreadPoolExecutor(max_workers=2 if llm_on else 8)
+        ex = ThreadPoolExecutor(max_workers=2)
         futs = {ex.submit(one, ch, u): u for ch, u in todo}
         pending_futs = set(futs.keys())
         deadline = time.time() + BATCH_SECONDS
@@ -844,8 +930,8 @@ with t_gen:
         else:
             st.info("所选小节均已生成，无需重复生成。")
 
-    # 自动分批推进：每批 ≤ BATCH_SIZE 节 → 落盘 → st.rerun 续下一批；任何时刻断开最多只丢正在请求的 1~2 节
-    if queue:
+    # 自动分批推进：每批 ≤ BATCH_SIZE 节 → 落盘 → st.rerun 续下一批；未配置接口时不允许启动生成
+    if queue and llm_on:
         batch_ids, rest = queue[:BATCH_SIZE], queue[BATCH_SIZE:]
         todo = [(unit_by_id[i][0], unit_by_id[i][1]) for i in batch_ids]
         _ok, _errs = run_batch(todo)
@@ -870,7 +956,8 @@ with t_gen:
         except Exception:
             pass
         saved_n = sum(1 for v in (saved or {}).get("sections", {}).values() if v.get("text"))
-        st.caption(f"当前项目磁盘上已保存 {saved_n} 个小节正文（每生成一节即落盘；刷新页面、切换标签后自动恢复）。")
+        st.caption(f"当前项目磁盘上已保存 {saved_n} 个小节正文（每生成一节即落盘；刷新页面、切换标签后自动恢复）。"
+                   "分节缓存仅用于中断续跑：导出完整技术标后默认自动清理本地与云端缓存，不长期占用仓库。")
         if gh_enabled:
             g1, g2 = st.columns(2)
             if g1.button("☁️ 立即备份到 GitHub", key=f"gh_push_now_{pid_key}", width="stretch"):
@@ -916,17 +1003,8 @@ with t_gen:
                     st.warning("备份文件中未找到正文数据。")
             except Exception as e:  # noqa
                 st.error(f"恢复失败：{e}")
-        if b3.button("🗑 清空本项目已生成正文", key=f"clear_btn_{pid_key}", width="stretch"):
-            try:
-                storage.clear_sections(pid_key)
-            except Exception:
-                pass
-            if gh_enabled:
-                try:
-                    with _GH_LOCK:
-                        gh_backup.push_sections(gh_cfg, _gh_path, {}, pid_key)
-                except Exception:
-                    pass
+        if b3.button("🧹 清理本项目分节缓存（本地+云端）", key=f"clear_btn_{pid_key}", width="stretch"):
+            _cres = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None, drop_session=False)
             st.session_state["sections"][pid_key] = {}
             st.session_state[queue_key] = []
             st.session_state[target_key] = []
@@ -934,7 +1012,28 @@ with t_gen:
             st.session_state.pop(err_key, None)
             for k in [k for k in st.session_state.keys() if str(k).startswith(f"ta_{pid_key}_")]:
                 st.session_state.pop(k, None)
+            if _cres.get("note"):
+                st.warning("清理完成，但有以下提示：" + str(_cres["note"]))
+            else:
+                st.success("已清理本项目本地分节缓存" + ("和云端断点文件" if gh_enabled else "") + "。")
             st.rerun()
+        with st.expander("🧹 清空所有历史缓存（本地 + 云端）", expanded=False):
+            st.caption("删除所有项目的分节断点文件，不影响已经下载到电脑的 Word 技术标。")
+            _confirm_all = st.checkbox("我确认清空所有项目的本地与云端分节缓存", key=f"confirm_clear_all_{pid_key}")
+            if st.button("清空全部历史缓存", disabled=not _confirm_all, key=f"clear_all_btn_{pid_key}"):
+                _cres_all = cleanup_all_cache(gh_cfg if gh_enabled else None)
+                st.session_state[queue_key] = []
+                st.session_state[target_key] = []
+                st.session_state.pop(summary_key, None)
+                st.session_state.pop(err_key, None)
+                _msg = f"已清理本地缓存文件 {_cres_all.get('local_n', 0)} 个"
+                if gh_enabled:
+                    _msg += f"、云端断点文件 {len(_cres_all.get('cloud_paths') or [])} 个"
+                if _cres_all.get("note"):
+                    st.warning(_msg + "；提示：" + str(_cres_all["note"]))
+                else:
+                    st.success(_msg + "。")
+                st.rerun()
 
     # 进度一览
     prog_rows = []
@@ -950,7 +1049,7 @@ with t_gen:
             for u in ch["units"]:
                 item = sections.get(u["id"]) or {}
                 text = item.get("text", "")
-                src_tag = {"llm": "🤖 大模型生成", "offline": "📝 离线要点草稿", "manual": "✍️ 人工编辑"}.get(item.get("source", ""), "⬜ 未生成")
+                src_tag = {"llm": "🤖 大模型生成", "offline": "📝 历史草稿", "manual": "✍️ 人工编辑"}.get(item.get("source", ""), "⬜ 未生成")
                 st.markdown(f"**{u['num']}{u['title']}**  · 目标 {u['chars']:,} 字 / {fmt_pages(u['pages'])} 页 · {src_tag} · 当前 {writer.estimate_chars(text):,} 字")
                 with st.popover("查看写作要点 / 建议子结构") if hasattr(st, "popover") else st.container():
                     if u.get("hint"):
@@ -1037,13 +1136,32 @@ with t_check:
     total_u = sum(len(ch["units"]) for ch in plan["chapters"])
     st.caption(f"当前已生成 {filled}/{total_u} 小节；未生成的小节导出为“本节内容待补充”。" + export_tip)
 
+    if st.session_state.get(f"export_clean_note_{pid_key}"):
+        st.info(st.session_state[f"export_clean_note_{pid_key}"])
+    clean_after_export = st.checkbox(
+        "导出成功后自动清理分节缓存（本地 + 云端；分节缓存仅用于中断续跑，清理后不占用仓库）",
+        value=True, key=f"clean_after_export_{pid_key}")
+
     c_ex1, c_ex2 = st.columns([1, 1.2])
     if c_ex1.button(btn_label, type="primary", width="stretch"):
         try:
             data = docx_export.build_docx(project, plan, sections, include_tables=True)
+            if not data:
+                raise RuntimeError("生成的 Word 文件为空")
             st.session_state[f"docx_{pid_key}"] = data
             st.session_state[f"docx_check_{pid_key}"] = checker.check_docx(
                 data, page_limit=plan["page_limit"], is_dark=DARK)
+            if clean_after_export:
+                _clean_res = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None, drop_session=False)
+                st.session_state[queue_key] = []
+                st.session_state[target_key] = []
+                _note = f"✅ 已生成技术标 Word，并自动清理本地 {filled} 个分节断点缓存"
+                if gh_enabled:
+                    _note += ("、已删除云端断点文件" if not _clean_res.get("note") else
+                              "、云端断点清理未完成（" + str(_clean_res.get("note"))[:120] + "）")
+                _note += "。当前页面仍保留正文与 Word 可下载，刷新页面后不保留；请及时下载 Word。"
+                st.session_state[f"export_clean_note_{pid_key}"] = _note
+                st.rerun()
         except Exception as e:  # noqa
             st.error(f"导出失败：{e}")
 
@@ -1098,16 +1216,16 @@ with t_about:
     st.markdown("#### 平台定位与工作流")
     st.markdown("""
 本平台把《AI 应用成果征集表——技术标编制及施工方案审核应用》中的 7 步人工编制流程，拆成可执行的模块，
-并把三套真实招标文件（河北金融学院学生宿舍一标段·暗标、河北交通职业技术学院二标段·EPC暗标、广元市启明星危险废物渣场地下水污染综合防治工程·明标）的评分办法、编制要求、工程量清单与样本目录内置为“知识底座”。
+并把三套真实招标文件（河北金融学院学生宿舍一标段·暗标、河北交通职业技术学院二标段·工程总承包暗标、广元市启明星危险废物渣场地下水污染综合防治工程·明标）的评分办法、编制要求、工程量清单与样本目录内置为“知识底座”。
 """)
     flow = pd.DataFrame([
-        ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：自动识别页数限制、暗标/明标规则、评分项、清单项；解析施工图 PDF 得到图纸目录、专业构成、设计参数，并可 AI 提炼图纸会审要点"),
+        ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：自动识别页数限制、暗标/明标规则、评分项、清单项；解析施工图 PDF 得到图纸目录、专业构成、设计参数，并可提炼图纸会审要点"),
         ("2. 依据评审项生成目录，按分值分配页数", "④ 目录与页数：按评分分值占比自动配页、折算目标字数，逐章展开二级目录"),
         ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑥ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
-        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：逐小节调用大模型 API 生成（自动注入图纸要点），或离线要点草稿；逐节落盘自动保存，分批（每批3节）自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、JSON 备份与可选 GitHub 私有仓库云备份"),
+        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：必须配置大模型接口后逐小节生成正文（自动注入图纸要点）；逐节落盘自动保存，分批（每批3节）自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、备份恢复与可选 GitHub 私有仓库临时云备份"),
         ("5. 大篇幅标书扩展三、四级目录分块生成", "⑤ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
         ("6. 暗标格式与内容一致性质检", "⑦ 体检：暗标 14 项暗标合规检查；明标核对通用模板格式、封面、目录、页眉页码与完整性"),
-        ("7. 导出合规技术标", "⑦ 导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word"),
+        ("7. 导出合规技术标", "⑦ 导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word；导出成功后自动清理本地与云端分节缓存（默认开启，可关闭）"),
     ], columns=["原成果流程", "平台对应模块"])
     st.dataframe(flow, hide_index=True, width="stretch")
 
@@ -1116,7 +1234,7 @@ with t_about:
     with col1:
         st.markdown(f"""
 - **预置标的 1**：河北金融学院学生宿舍建设项目工程施工一标段（施工总承包，暗标 80 分，页数 ≤150 页，含 1546 条工程量清单项）
-- **预置标的 2**：河北交通职业技术学院栾城校区 5#学生宿舍、1#食堂建设项目工程总承包（二标段）（EPC，暗标 100 分，页数 ≤100 页）
+- **预置标的 2**：河北交通职业技术学院栾城校区 5#学生宿舍、1#食堂建设项目工程总承包（二标段）（工程总承包，暗标 100 分，页数 ≤100 页）
 - **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（施工总承包·**明标**，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板）
 - **知识库**：{len(kb.KNOWLEDGE.get('entries', []))} 类章节写作要点 + 三套样本标书的二级目录结构
 - **资源模板**：房建及环境修复两套（施工机械 {len(kb.TEMPLATES.get('mech', []))}+{len(kb.TEMPLATES.get('env_mech', []))} 项、试验检测仪器 {len(kb.TEMPLATES.get('instruments', []))}+{len(kb.TEMPLATES.get('env_instruments', []))} 项、劳动力工种 {len(kb.TEMPLATES.get('labor', []))}+{len(kb.TEMPLATES.get('env_labor', []))} 个、危大工程 {len(kb.TEMPLATES.get('hazards', []))}+{len(kb.TEMPLATES.get('env_hazards', []))} 项）
@@ -1124,24 +1242,24 @@ with t_about:
     with col2:
         st.markdown("""
 - **技术架构**：Streamlit + Python；`pymupdf` 解析 PDF、`python-docx` 读写 Word、`ezdxf` 解析 DXF；DWG 走“云端纯 Python 解析（2004/2007 格式）+ 本地 CAD 小助手 `tools/cad_text_agent`（AutoCAD accoreconsole，任意版本批量提取全文文字）”；大模型走 OpenAI 兼容接口（火山方舟 / DeepSeek / 通义千问 / 智谱等）
-- **隐私**：API Key 只保存在当前浏览器会话；本地小助手只在本机运行，不上传、不修改原图纸
-- **部署**：代码在 GitHub，Streamlit Community Cloud 一键部署（main 分支 / `app.py`）
+- **隐私**：接口密钥只保存在当前浏览器会话；本地小助手只在本机运行，不上传、不修改原图纸
+- **部署**：代码在 GitHub，Streamlit Community Cloud 一键部署（主分支 / `app.py`）
 - **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准；明标导出模板可按招标文件“投标文件格式”自行调整；AutoCAD 2010 及以上格式 DWG 请用本地小助手提取文字包（或另存为 DXF / 2004 格式 DWG）后上传
 """)
 
-    with st.expander("大模型 API 配置示例（火山方舟 / DeepSeek）"):
+    with st.expander("大模型接口配置示例（火山方舟 / DeepSeek）"):
         st.code("""# 火山方舟（豆包）
-Base URL: https://ark.cn-beijing.volces.com/api/v3
-模型名称: 控制台创建的推理接入点 ID（如 ep-2025xxxx）或支持的模型名
-API Key : 在火山方舟控制台获取
+接口地址: https://ark.cn-beijing.volces.com/api/v3
+模型名称: 控制台创建的推理接入点编号（如 ep-2025xxxx）或支持的模型名
+接口密钥: 在火山方舟控制台获取
 
 # DeepSeek
-Base URL: https://api.deepseek.com/v1
+接口地址: https://api.deepseek.com/v1
 模型名称: deepseek-chat
-API Key : 在 DeepSeek 开放平台获取
+接口密钥: 在 DeepSeek 开放平台获取
 
 # 通义千问（DashScope 兼容模式）
-Base URL: https://dashscope.aliyuncs.com/compatible-mode/v1
+接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.4 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增图纸分析（PDF/DWG/DXF/图纸文本包）、分批断点续跑（每批3节防断线）与 GitHub 私有仓库云备份（可选） · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.5 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增：必须配置大模型接口后才能生成正文小节；导出成功后自动清理本地与云端分节缓存、7 天过期缓存自动清理、界面中文化 · 仅用于内部技术标编制辅助")
