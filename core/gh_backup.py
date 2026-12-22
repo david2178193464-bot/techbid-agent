@@ -25,8 +25,91 @@ def _headers(token: str) -> dict:
     }
 
 
+def _friendly_error(status: int, text: str, action: str = "访问") -> str:
+    """把 GitHub 原始报错翻译成可操作的中文提示（尤其 403 令牌权限问题）。"""
+    raw = (text or "").strip()
+    try:
+        j = json.loads(raw)
+        raw = str(j.get("message") or raw)
+    except Exception:
+        pass
+    low = raw.lower()
+    if status == 401 or "bad credentials" in low:
+        return ("GitHub 访问失败 401：访问令牌无效或已过期。请重新生成细粒度令牌，"
+                "并确认已粘贴完整（github_pat_ 开头）且未多复制空格。")
+    if status == 403 and ("resource not accessible by personal access token" in low
+                          or "resource not accessible by integration" in low):
+        return ("GitHub 访问被拒绝 403：访问令牌权限不足（与仓库公开/私有无关）。"
+                "请检查细粒度令牌：① Resource owner 为仓库所有者；② Repository access 选中 techbid-progress；"
+                "③ Repository permissions → Contents 设为 Read and write；④ 若令牌已过期请重新生成。"
+                "改好后点「测试云端连接」验证。")
+    if status == 403:
+        return ("GitHub 访问被拒绝 403：" + raw[:140] +
+                "。请确认令牌未过期且对备份仓库有 Contents 读写权限（私有/公开不影响权限）。")
+    if status == 404:
+        return ("GitHub 未找到仓库或分支（404）：请确认仓库名为“所有者/仓库名”且拼写正确、令牌已选中该仓库；"
+                "新仓库请确认分支为 main。")
+    if status == 409:
+        return "GitHub 写入冲突 409：云端文件刚被其他操作更新，请稍后重试一次。"
+    if status == 422:
+        return "GitHub 请求无效 422：" + raw[:140] + "（常见原因：分支不存在或缺少文件 sha）"
+    return f"GitHub {action}失败 {status}：{raw[:160]}"
+
+
 def _url(repo: str, path: str) -> str:
     return f"{_API}/repos/{repo.strip().strip('/')}/contents/{path.lstrip('/')}"
+
+
+def test_connection(cfg: dict, timeout: int = 20) -> str:
+    """校验备份仓库、分支与令牌 Contents 读写权限；成功返回说明文字，失败抛出友好异常。"""
+    repo = str(cfg.get("repo") or "").strip().strip("/")
+    branch = str(cfg.get("branch") or "main").strip() or "main"
+    token = str(cfg.get("token") or "").strip()
+    if not repo or "/" not in repo:
+        raise RuntimeError("备份仓库格式应为：所有者/仓库名（例如 david2178193464-bot/techbid-progress）")
+    if not token:
+        raise RuntimeError("尚未填写访问令牌")
+    headers = _headers(token)
+
+    # 1) 仓库可读（同时验证令牌是否被授权访问该仓库）
+    r = requests.get(f"{_API}/repos/{repo}", headers=headers, timeout=timeout)
+    if r.status_code >= 400:
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "读取仓库"))
+    info = r.json() if isinstance(r.json(), dict) else {}
+    visibility = "私有" if info.get("private") else "公开"
+
+    # 2) 目标分支存在
+    rb = requests.get(f"{_API}/repos/{repo}/branches/{branch}", headers=headers, timeout=timeout)
+    if rb.status_code == 404:
+        raise RuntimeError(f"GitHub 分支不存在（404）：仓库 {repo} 没有分支 {branch}，请填写正确的分支名（通常为 main）。")
+    if rb.status_code >= 400:
+        raise RuntimeError(_friendly_error(rb.status_code, rb.text, "读取分支"))
+
+    # 3) 实际写入并删除一个测试文件（验证 Contents 写权限，不依赖猜测权限）
+    test_path = "progress/.techbid_connection_test"
+    url = _url(repo, test_path)
+    content = base64.b64encode(f"techbid connection test {int(time.time())}".encode("utf-8")).decode("ascii")
+    rg = requests.get(url, headers=headers, params={"ref": branch}, timeout=timeout)
+    sha = rg.json().get("sha") if rg.status_code == 200 and isinstance(rg.json(), dict) else None
+    body = {"message": "chore: 测试技术标云备份连接", "content": content, "branch": branch}
+    if sha:
+        body["sha"] = sha
+    rp = requests.put(url, headers=headers, json=body, timeout=timeout)
+    if rp.status_code >= 400:
+        raise RuntimeError(_friendly_error(rp.status_code, rp.text, "写入"))
+    new_sha = None
+    try:
+        new_sha = ((rp.json() or {}).get("content") or {}).get("sha")
+    except Exception:
+        pass
+    if new_sha:
+        try:
+            requests.delete(url, headers=headers,
+                            json={"message": "chore: 清理连接测试文件", "sha": new_sha, "branch": branch},
+                            timeout=timeout)
+        except Exception:
+            pass
+    return f"云端连接成功：仓库 {repo}（{visibility}）分支 {branch} 可读写，访问令牌 Contents 权限正常。"
 
 
 def fetch_sections(cfg: dict, path: str, timeout: int = 15) -> tuple:
@@ -36,7 +119,7 @@ def fetch_sections(cfg: dict, path: str, timeout: int = 15) -> tuple:
     if r.status_code == 404:
         return {}, None
     if r.status_code >= 400:
-        raise RuntimeError(f"GitHub 读取失败 {r.status_code}：{r.text[:160]}")
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "读取"))
     j = r.json()
     if isinstance(j, list):
         raise RuntimeError("备份路径是目录，请把路径写到具体文件")
@@ -64,7 +147,7 @@ def push_sections(cfg: dict, path: str, sections: dict, project: str = "", timeo
     if r.status_code == 200:
         sha = r.json().get("sha")
     elif r.status_code not in (404,):
-        raise RuntimeError(f"GitHub 读取失败 {r.status_code}：{r.text[:160]}")
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "读取"))
 
     body = {
         "message": f"chore: 同步技术标正文断点（{project or 'project'}，{len(clean)} 节）",
@@ -75,7 +158,7 @@ def push_sections(cfg: dict, path: str, sections: dict, project: str = "", timeo
         body["sha"] = sha
     r = requests.put(url, headers=headers, json=body, timeout=timeout)
     if r.status_code >= 400:
-        raise RuntimeError(f"GitHub 写入失败 {r.status_code}：{r.text[:160]}")
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "写入"))
     try:
         return (r.json().get("commit") or {}).get("sha", "")
     except Exception:
@@ -90,7 +173,7 @@ def delete_sections(cfg: dict, path: str, timeout: int = 20) -> bool:
     if r.status_code == 404:
         return False
     if r.status_code >= 400:
-        raise RuntimeError(f"GitHub 读取失败 {r.status_code}：{r.text[:160]}")
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "读取"))
     j = r.json()
     if isinstance(j, list):
         raise RuntimeError("备份路径是目录，无法删除")
@@ -102,7 +185,7 @@ def delete_sections(cfg: dict, path: str, timeout: int = 20) -> bool:
     if r.status_code == 404:
         return False
     if r.status_code >= 400:
-        raise RuntimeError(f"GitHub 删除失败 {r.status_code}：{r.text[:160]}")
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "删除"))
     return True
 
 
@@ -113,7 +196,7 @@ def _list_section_files(cfg: dict, prefix: str = "progress", timeout: int = 15) 
     if r.status_code == 404:
         return []
     if r.status_code >= 400:
-        raise RuntimeError(f"GitHub 读取目录失败 {r.status_code}：{r.text[:160]}")
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "读取目录"))
     items = r.json()
     if not isinstance(items, list):
         return []
@@ -134,7 +217,7 @@ def _delete_by_sha(cfg: dict, url: str, sha: str, message: str, timeout: int = 2
     if r.status_code == 404:
         return False
     if r.status_code >= 400:
-        raise RuntimeError(f"GitHub 删除失败 {r.status_code}：{r.text[:160]}")
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "删除"))
     return True
 
 

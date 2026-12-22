@@ -392,6 +392,17 @@ with st.sidebar:
         gh_cfg = {"on": bool(gh_on and not _gh_danger), "repo": gh_repo.strip(),
                   "branch": (gh_branch.strip() or "main"), "token": _gh_token}
         gh_enabled = bool(gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"])
+        if gh_repo.strip() and _gh_token:
+            if st.button("🔌 测试云端连接（检查令牌读写权限）", key="gh_test_btn"):
+                try:
+                    st.success(gh_backup.test_connection(gh_cfg))
+                    for _k in list(st.session_state.keys()):
+                        if str(_k).startswith("gh_err_"):
+                            st.session_state.pop(_k, None)
+                except Exception as e:  # noqa
+                    st.error("云端连接失败：" + str(e)[:360])
+                    st.caption("提示：私有/公开不影响权限；403 多半是细粒度令牌没有给 techbid-progress 的 Contents 读写权限，"
+                               "或令牌未选中该仓库。修改权限后无需重启，直接再点一次测试即可。")
         if gh_enabled:
             if st.button("🧹 立即清理 7 天前过期云端缓存", key="gh_stale_btn"):
                 try:
@@ -498,6 +509,8 @@ st.caption(" ｜ ".join(tags))
 tabs = st.tabs(["① 招标解析", "② 工程量清单", "③ 图纸分析", "④ 目录与页数", "⑤ 正文生成",
                 "⑥ 资源与进度", "⑦ 审标与导出", "⑧ 平台说明"])
 t_tender, t_boq, t_dwg, t_plan, t_gen, t_res, t_check, t_about = tabs
+# 跨标签页可见的“正在生成”总进度条占位（仅在生成/自动补全时显示，空闲时清空）
+global_gen_slot = st.empty()
 
 # --------------------------------------------------------------------------- #
 # ① 招标解析
@@ -912,7 +925,11 @@ with t_gen:
                    f"（同一接口地址与密钥；轻量模型失败自动降级主模型）。当前并发 {cfg.get('workers', 3)} 路，自动智能分批。")
 
     if st.session_state.get(f"gh_err_{pid_key}"):
-        st.warning("GitHub 云备份提示：" + str(st.session_state.get(f"gh_err_{pid_key}"))[:240])
+        _ghe = str(st.session_state.get(f"gh_err_{pid_key}"))
+        st.warning("GitHub 云备份提示：" + _ghe[:400])
+        if any(_k in _ghe for _k in ("403", "401", "权限", "令牌")):
+            st.caption("排查：左侧「☁️ 断点云备份」→ 点「🔌 测试云端连接」；确认细粒度令牌选中 techbid-progress 且 Contents 为 Read and write；"
+                       "私有/公开不影响权限。未修好也不影响正文生成，本地成品快照与 JSON 备份会继续保护正文。")
     elif st.session_state.get(f"gh_note_{pid_key}"):
         st.caption("☁️ " + st.session_state.get(f"gh_note_{pid_key}"))
 
@@ -988,6 +1005,46 @@ with t_gen:
              if i in unit_by_id and not (sections.get(i) or {}).get("text")] if llm_on else []
     st.session_state[queue_key] = queue
     running = bool(queue)
+    export_pending_key = f"export_pending_{pid_key}"
+
+    # 页面内 + 顶部跨标签页进度条：随时看清是否还在生成、当前批次与总进度
+    inline_gen_slot = st.empty()
+
+    def current_phase_label() -> str:
+        if st.session_state.get(export_pending_key):
+            return "正在自动补全缺失小节（补齐后自动生成完整 Word，缓存暂不删除）"
+        if st.session_state.get(retry_done_key):
+            return "正在自动补跑失败/超时小节"
+        return "正在生成正文"
+
+    def show_gen_progress(status_text: str, batch_done: int = 0, batch_total: int = 0,
+                          global_too: bool = False):
+        _done = sum(1 for _ch, _u in all_units if (sections.get(_u["id"]) or {}).get("text"))
+        _pct = min(1.0, max(0.0, _done / max(1, total_u)))
+        _batch_txt = f" ｜ 本批 {batch_done}/{batch_total} 节" if batch_total else ""
+        _status = str(status_text)
+
+        def _paint(slot):
+            with slot.container():
+                st.markdown(f"**📊 总体生成进度：{_done} / {total_u} 节（{_pct * 100:.0f}%）**")
+                st.progress(_pct)
+                st.caption(f"状态：{_status}{_batch_txt}")
+
+        _paint(inline_gen_slot)
+        if global_too:
+            _paint(global_gen_slot)
+
+    if queue:
+        show_gen_progress(current_phase_label(), global_too=True)
+    else:
+        _done_idle = sum(1 for _ch, _u in all_units if (sections.get(_u["id"]) or {}).get("text"))
+        if _done_idle >= total_u and total_u > 0:
+            show_gen_progress("✅ 全部小节已生成完成，可前往「⑦ 审标与导出」生成 Word")
+        elif not llm_on:
+            show_gen_progress("⏸ 未配置大模型接口，暂不能生成")
+        else:
+            show_gen_progress(f"⏸ 当前未在生成，还剩 {max(0, total_u - _done_idle)} 节待生成")
+        global_gen_slot.empty()
 
     c_sel, c_btn = st.columns([2.4, 1])
     with c_sel:
@@ -1004,7 +1061,7 @@ with t_gen:
                "若断线/刷新，重新打开后只补剩余小节。完整导出 Word 后默认自动清理断点缓存。")
 
     def cloud_push_now():
-        """把当前磁盘断点上传 GitHub；返回错误字符串或 None（供工作线程直接调用）。"""
+        """把当前磁盘断点上传 GitHub；返回错误字符串或 None（主线程每批完成后调用一次）。"""
         if not gh_enabled:
             return None
         try:
@@ -1051,8 +1108,7 @@ with t_gen:
 
     def run_batch(todo):
         """生成一小批小节，每节完成即写盘；返回 (完成数, [(uid,错误)], [失败uid])。"""
-        progress = st.progress(0.0, text=f"正在生成本批 {len(todo)} 节…")
-        status_box = st.empty()
+        show_gen_progress(current_phase_label(), 0, len(todo), global_too=True)
         errs = []
         failed_ids = []
         done_n = 0
@@ -1068,7 +1124,7 @@ with t_gen:
                     if text and text.strip():
                         if not storage.save_section(pid_key, u["id"], text, src):
                             raise RuntimeError("断点写入磁盘失败（存储目录不可写）")
-                        return u["id"], text, src, cloud_push_now(), meta
+                        return u["id"], text, src, meta
                     last_err = RuntimeError("模型返回空内容")
                 except Exception as e:  # noqa
                     last_err = e
@@ -1095,22 +1151,24 @@ with t_gen:
                 for fut in done_set:
                     u = futs[fut]
                     try:
-                        uid, text, src, gh_err, meta = fut.result()
+                        uid, text, src, meta = fut.result()
                         sections[uid] = {"text": text, "source": src}
                         record_model_meta(meta)
-                        if gh_err:
-                            st.session_state[f"gh_err_{pid_key}"] = "云备份上传失败：" + gh_err
                     except Exception as e:  # noqa
                         errs.append((u["id"], str(e)))
                         failed_ids.append(u["id"])
                     done_n += 1
-                    progress.progress(min(1.0, done_n / max(1, len(todo))),
-                                      text=f"本批已完成 {done_n}/{len(todo)} 节（逐节落盘，中断后只补未生成的）")
-                    status_box.caption(f"最近完成：{u['num']}{u['title']}")
+                    show_gen_progress(f"{current_phase_label()}｜最近：{u['num']}{u['title']}",
+                                      done_n, len(todo), global_too=True)
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
-        progress.empty()
-        status_box.empty()
+        # 云备份改为每批完成由主线程按顺序上传一次，避免多线程同时写同一文件造成冲突和冗余提交
+        if gh_enabled and done_n > 0:
+            _gerr = cloud_push_now()
+            if _gerr:
+                st.session_state[f"gh_err_{pid_key}"] = "云备份上传失败：" + _gerr
+            else:
+                st.session_state.pop(f"gh_err_{pid_key}", None)
         for uid in [u["id"] for _, u in todo]:
             if (sections.get(uid) or {}).get("text"):
                 st.session_state.pop(f"ta_{pid_key}_{uid}", None)
@@ -1415,12 +1473,22 @@ with t_check:
 
     filled = sum(1 for ch in plan["chapters"] for u in ch["units"] if (sections.get(u["id"]) or {}).get("text"))
     total_u = sum(len(ch["units"]) for ch in plan["chapters"])
-    st.caption(f"当前已生成 {filled}/{total_u} 小节；未生成的小节导出为“本节内容待补充”。" + export_tip)
+    st.caption(f"当前已生成 {filled}/{total_u} 小节；导出前会自动检查完整性：缺节时阻止导出并自动补全缺失小节，"
+               "补齐并生成完整 Word 后才清理缓存。" + export_tip)
 
+    export_pending_note_key = f"export_pending_note_{pid_key}"
+    _ex_note = str(st.session_state.get(export_pending_note_key) or "")
+    if _ex_note:
+        if _ex_note.startswith("❌"):
+            st.error(_ex_note)
+        elif _ex_note.startswith("✅"):
+            st.success(_ex_note)
+        else:
+            st.warning(_ex_note)
     if st.session_state.get(f"export_clean_note_{pid_key}"):
         st.info(st.session_state[f"export_clean_note_{pid_key}"])
     clean_after_export = st.checkbox(
-        "导出成功后自动清理分节缓存（本地 + 云端；分节缓存仅用于中断续跑，清理后不占用仓库）",
+        "完整导出成功且复检通过后自动清理分节断点（本地 + 云端；缺节、失败或复检不通过时保留缓存不删除）",
         value=True, key=f"clean_after_export_{pid_key}")
 
     snap_key = f"export_sections_{pid_key}"
@@ -1430,106 +1498,209 @@ with t_check:
         return sum(1 for ch in plan["chapters"] for u in ch["units"]
                    if isinstance(sec_dict.get(u["id"]), dict) and (sec_dict.get(u["id"]) or {}).get("text"))
 
-    c_ex1, c_ex2 = st.columns([1, 1.2])
-    if c_ex1.button(btn_label, type="primary", width="stretch"):
+    def _missing_units(sec_dict: dict) -> list:
+        """返回仍缺失正文的 [(chapter, unit)]：空正文视为缺失。"""
+        out = []
+        for _ch in plan["chapters"]:
+            for _u in _ch["units"]:
+                _item = sec_dict.get(_u["id"]) or {}
+                _txt = _item.get("text", "") if isinstance(_item, dict) else str(_item)
+                if not str(_txt).strip():
+                    out.append((_ch, _u))
+        return out
+
+    def _merge_all_sources() -> tuple:
+        """导出前把全部备份层合并进会话，返回 (各来源诊断, 非空正文节数)。"""
+        _diag = {}
         try:
-            # 导出前把全部备份层合并进会话：磁盘断点 → 本地成品快照 → 会话草稿快照 → 上次导出快照
-            _diag = {}
+            _d = storage.load_sections(pid_key).get("sections", {})
+            _diag["磁盘断点"] = _count_filled(_d)
+            storage.merge_sections(sections, _d)
+        except Exception:
+            _diag["磁盘断点"] = 0
+        try:
+            _f = storage.load_final_sections(pid_key).get("sections", {})
+            _diag["本地成品快照"] = _count_filled(_f)
+            storage.merge_sections(sections, _f)
+        except Exception:
+            _diag["本地成品快照"] = 0
+        try:
+            _dr = st.session_state.get(f"draft_sections_{pid_key}")
+            _diag["会话草稿快照"] = _count_filled(_dr) if isinstance(_dr, dict) else 0
+            if isinstance(_dr, dict):
+                storage.merge_sections(sections, _dr)
+        except Exception:
+            _diag["会话草稿快照"] = 0
+        try:
+            _sn = st.session_state.get(snap_key)
+            _diag["上次导出快照"] = _count_filled(_sn) if isinstance(_sn, dict) else 0
+            if isinstance(_sn, dict):
+                storage.merge_sections(sections, _sn)
+        except Exception:
+            _diag["上次导出快照"] = 0
+        _filled = _count_filled(sections)
+        if _filled < total_u and gh_enabled:
             try:
-                _d = storage.load_sections(pid_key).get("sections", {})
-                _diag["磁盘断点"] = _count_filled(_d)
-                storage.merge_sections(sections, _d)
+                _rem_exp, _ = gh_backup.fetch_sections(gh_cfg, _gh_path)
+                _diag["云端断点"] = _count_filled(_rem_exp) if isinstance(_rem_exp, dict) else 0
+                if _rem_exp:
+                    storage.merge_sections(sections, _rem_exp)
+                    _filled = _count_filled(sections)
             except Exception:
-                _diag["磁盘断点"] = 0
+                _diag["云端断点"] = 0
+        if _filled > 0:
+            st.session_state["sections"][pid_key] = sections
+            _snap_now = section_snapshot(sections)
+            st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap_now)
             try:
-                _f = storage.load_final_sections(pid_key).get("sections", {})
-                _diag["本地成品快照"] = _count_filled(_f)
-                storage.merge_sections(sections, _f)
+                storage.save_final_sections(pid_key, sections)
             except Exception:
-                _diag["本地成品快照"] = 0
+                pass
+        return _diag, _filled
+
+    def _queue_missing_for_export(missing: list):
+        """把缺失小节自动排入生成队列；补齐后由导出区自动继续生成完整 Word。"""
+        missing_ids = [u["id"] for _, u in missing]
+        st.session_state[queue_key] = list(missing_ids)
+        st.session_state[target_key] = list(missing_ids)
+        st.session_state[err_key] = []
+        st.session_state[err_map_key] = {}
+        st.session_state[retry_key] = []
+        st.session_state[retry_done_key] = False
+        st.session_state.pop(retry_note_key, None)
+        st.session_state.pop(summary_key, None)
+        st.session_state.pop(f"export_clean_note_{pid_key}", None)
+        st.session_state[export_pending_key] = True
+        _names = [f"{u.get('num', '')}{u.get('title', '')}" for _, u in missing[:8]]
+        _more = f" 等共 {len(missing)} 节" if len(missing) > 8 else ""
+        st.session_state[export_pending_note_key] = (
+            f"⚠️ 检测到 {len(missing)} 节正文缺失，已阻止导出不完整 Word，并自动排入补全队列（不删除任何缓存）；"
+            f"补齐后会自动生成完整 Word、自动审标修正，复检通过后才清理断点缓存。缺失小节示例："
+            + "、".join(_names) + _more)
+        st.rerun()
+
+    def _run_export():
+        """完整性预检 → 自动补缺 → 生成 Word → 审标修正 → 复检通过才清理缓存。"""
+        st.session_state.pop(export_pending_note_key, None)
+        try:
+            _diag, filled_now = _merge_all_sources()
+            missing = _missing_units(sections)
+            if missing:
+                _diag["当前会话"] = filled_now
+                _diag_txt = "、".join(f"{k} {v} 节" for k, v in _diag.items()) or "均无"
+                if llm_on:
+                    _queue_missing_for_export(missing)
+                    return
+                st.session_state[export_pending_key] = False
+                st.session_state[export_pending_note_key] = (
+                    f"❌ 当前会话还有 {len(missing)} 节正文缺失（已取消生成 Word，避免导出只有“本节内容待补充”的残缺标书）。"
+                    f"各来源诊断：{_diag_txt}。未配置大模型接口，无法自动补全；所有正文缓存与本地成品快照均已保留，未删除。"
+                    "请先在左侧配置大模型接口后重试（会自动补全缺失小节），或在「⑤ 已保存正文管理」上传包含正文的 JSON 备份恢复。")
+                st.rerun()
+                return
+            data = docx_export.build_docx(project, plan, sections, include_tables=True)
+            if not data:
+                raise RuntimeError("生成的 Word 文件为空")
+            audit_report = None
+            fixed_data = data
             try:
-                _dr = st.session_state.get(f"draft_sections_{pid_key}")
-                _diag["会话草稿快照"] = _count_filled(_dr) if isinstance(_dr, dict) else 0
-                if isinstance(_dr, dict):
-                    storage.merge_sections(sections, _dr)
-            except Exception:
-                _diag["会话草稿快照"] = 0
-            try:
-                _sn = st.session_state.get(snap_key)
-                _diag["上次导出快照"] = _count_filled(_sn) if isinstance(_sn, dict) else 0
-                if isinstance(_sn, dict):
-                    storage.merge_sections(sections, _sn)
-            except Exception:
-                _diag["上次导出快照"] = 0
-            filled_now = _count_filled(sections)
-            if filled_now == 0 and gh_enabled:
+                fixed_data, audit_report = reviewer.audit_and_fix(
+                    data, project, is_dark=DARK, page_limit=plan["page_limit"])
+            except Exception as ae:  # noqa
+                st.session_state[f"export_audit_warn_{pid_key}"] = "自动审标修正未完成，已保留原始合规导出文件：" + str(ae)[:160]
+            after_results = (audit_report["after"] if audit_report
+                             else checker.check_docx(fixed_data, page_limit=plan["page_limit"], is_dark=DARK))
+            after_sum = checker.summarize(after_results)
+            # AI 自动排查：若复检仍有不通过项，再自动修正一轮（最多一次额外重试）
+            if int(after_sum.get("fail", 0) or 0) > 0:
                 try:
-                    _rem_exp, _ = gh_backup.fetch_sections(gh_cfg, _gh_path)
-                    _diag["云端断点"] = _count_filled(_rem_exp) if isinstance(_rem_exp, dict) else 0
-                    if _rem_exp:
-                        storage.merge_sections(sections, _rem_exp)
-                        filled_now = _count_filled(sections)
-                except Exception:
-                    _diag["云端断点"] = 0
-            if filled_now > 0:
-                st.session_state["sections"][pid_key] = sections
-                _snap_now = section_snapshot(sections)
-                st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap_now)
-                try:
-                    storage.save_final_sections(pid_key, sections)
+                    fixed2, report2 = reviewer.audit_and_fix(
+                        fixed_data, project, is_dark=DARK, page_limit=plan["page_limit"])
+                    sum2 = checker.summarize(report2["after"])
+                    if int(sum2.get("fail", 0) or 0) < int(after_sum.get("fail", 0) or 0):
+                        fixed_data, audit_report = fixed2, report2
+                        after_results = report2["after"]
+                        after_sum = sum2
                 except Exception:
                     pass
-            if filled_now == 0 and total_u > 0:
-                _diag["当前会话"] = 0
-                _diag_txt = "、".join(f"{k} {v} 节" for k, v in _diag.items()) or "均无"
-                st.error("当前会话没有可用的正文（已取消生成 Word，避免导出只有“本节内容待补充”的空标书）。"
-                         f"各来源诊断：{_diag_txt}。"
-                         "请先到「⑤ 正文生成」查看正文是否真的生成完成，或在「⑤ 已保存正文管理」上传包含正文的 JSON 备份恢复后再导出；"
-                         "若之前已成功生成 Word，可直接下载右侧保留的文件。")
-            else:
-                data = docx_export.build_docx(project, plan, sections, include_tables=True)
-                if not data:
-                    raise RuntimeError("生成的 Word 文件为空")
-                audit_report = None
-                fixed_data = data
-                try:
-                    fixed_data, audit_report = reviewer.audit_and_fix(
-                        data, project, is_dark=DARK, page_limit=plan["page_limit"])
-                except Exception as ae:  # noqa
-                    st.warning("自动审标修正未完成，已保留原始合规导出文件：" + str(ae)[:160])
+            _fail_n = int(after_sum.get("fail", 0) or 0)
+            _content_bad = any(r.get("item") == "内容完整性" and r.get("status") != "pass"
+                               for r in after_results)
+            if _fail_n > 0 or _content_bad:
+                # Word 复检报错：保留全部缓存与成品快照，绝对不清理；把问题报告留给用户查看
                 st.session_state[f"docx_{pid_key}"] = fixed_data
-                st.session_state[f"docx_check_{pid_key}"] = (
-                    audit_report["after"] if audit_report else
-                    checker.check_docx(fixed_data, page_limit=plan["page_limit"], is_dark=DARK))
+                st.session_state[f"docx_check_{pid_key}"] = after_results
                 if audit_report:
                     st.session_state[audit_key] = audit_report
-                else:
-                    st.session_state.pop(audit_key, None)
-                _snap_export = section_snapshot(sections)
-                st.session_state[snap_key] = copy.deepcopy(_snap_export)
-                st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap_export)
-                st.session_state["sections"][pid_key] = sections
-                try:
-                    storage.save_final_sections(pid_key, sections)
-                except Exception:
-                    pass
-                _fixed_n = audit_report["fixed_count"] if audit_report else 0
-                if clean_after_export:
-                    _clean_res = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None, drop_session=False)
-                    st.session_state[queue_key] = []
-                    st.session_state[target_key] = []
-                    _note = f"✅ 已生成技术标 Word，自动审标修正 {_fixed_n} 项，并清理本地 {filled_now} 个分节断点缓存"
-                    if gh_enabled:
-                        _note += ("、已删除云端断点文件" if not _clean_res.get("note") else
-                                  "、云端断点清理未完成（" + str(_clean_res.get("note"))[:120] + "）")
-                    _note += "。当前会话与本地成品快照已保留完整正文，可重复生成 Word，刷新页面也会自动恢复；云备份不再长期占用仓库。"
-                    st.session_state[f"export_clean_note_{pid_key}"] = _note
-                else:
-                    st.session_state[f"export_clean_note_{pid_key}"] = (
-                        f"✅ 已生成技术标 Word 并完成审标自动修正 {_fixed_n} 项；本次未清理分节缓存。")
+                st.session_state[export_pending_key] = False
+                st.session_state[export_pending_note_key] = (
+                    f"❌ Word 复检未通过（不通过 {_fail_n} 项"
+                    + ("、内容完整性仍有待补充占位" if _content_bad else "")
+                    + "）。为避免重新生成耗时耗钱，本次未删除任何本地/云端断点缓存与本地成品快照；"
+                    "请查看下方审标问题明细，补充或调整后直接再次点击生成 Word 即可（无需重跑已生成正文）。")
                 st.rerun()
-        except Exception as e:  # noqa
-            st.error(f"导出失败：{e}")
+                return
+            st.session_state[f"docx_{pid_key}"] = fixed_data
+            st.session_state[f"docx_check_{pid_key}"] = after_results
+            if audit_report:
+                st.session_state[audit_key] = audit_report
+            else:
+                st.session_state.pop(audit_key, None)
+            _snap_export = section_snapshot(sections)
+            st.session_state[snap_key] = copy.deepcopy(_snap_export)
+            st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap_export)
+            st.session_state["sections"][pid_key] = sections
+            try:
+                storage.save_final_sections(pid_key, sections)
+            except Exception:
+                pass
+            st.session_state[export_pending_key] = False
+            st.session_state.pop(export_pending_note_key, None)
+            _fixed_n = audit_report["fixed_count"] if audit_report else 0
+            if clean_after_export:
+                _clean_res = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None, drop_session=False)
+                st.session_state[queue_key] = []
+                st.session_state[target_key] = []
+                _note = f"✅ 已生成完整技术标 Word（全部 {total_u} 节齐全），自动审标修正 {_fixed_n} 项，并清理本地 {filled_now} 个分节断点缓存"
+                if gh_enabled:
+                    _note += ("、已删除云端断点文件" if not _clean_res.get("note") else
+                              "、云端断点清理未完成（" + str(_clean_res.get("note"))[:120] + "）")
+                _note += "。当前会话与本地成品快照已保留完整正文，可重复生成 Word，刷新页面也会自动恢复；云备份不再长期占用仓库。"
+                st.session_state[f"export_clean_note_{pid_key}"] = _note
+            else:
+                st.session_state[f"export_clean_note_{pid_key}"] = (
+                    f"✅ 已生成完整技术标 Word（全部 {total_u} 节齐全）并完成审标自动修正 {_fixed_n} 项；本次未清理分节缓存。")
+            st.rerun()
+        except BaseException as e:
+            # 让 Streamlit 的 rerun/stop 控制流继续向上传递，仅捕获真正的业务/程序错误
+            if e.__class__.__name__ in ("RerunException", "StopException"):
+                raise
+            st.session_state[export_pending_key] = False
+            st.session_state[export_pending_note_key] = (
+                f"❌ 生成 Word 失败：{e}。已保留全部正文缓存与本地成品快照（未删除），"
+                "排查或修复后可直接再次点击生成，无需重新生成正文。")
+            st.rerun()
+
+    c_ex1, c_ex2 = st.columns([1, 1.2])
+    _btn_clicked = c_ex1.button(btn_label, type="primary", width="stretch", disabled=running)
+    if running:
+        c_ex1.caption("⏳ 正文仍在生成或自动补全中，完成后才可导出，避免导出缺节标书。")
+    if _btn_clicked:
+        _run_export()
+    elif st.session_state.get(export_pending_key) and not running:
+        # 自动补全队列已跑完：成功则自动生成完整 Word；仍有失败则停止并保留缓存
+        _missing_auto = _missing_units(sections)
+        if not _missing_auto:
+            _run_export()
+        else:
+            _names = [f"{u.get('num', '')}{u.get('title', '')}" for _, u in _missing_auto[:8]]
+            st.session_state[export_pending_key] = False
+            st.session_state[export_pending_note_key] = (
+                f"❌ 自动补全后仍缺少 {len(_missing_auto)} 节正文（{'、'.join(_names)}"
+                + (" 等" if len(_missing_auto) > 8 else "") +
+                "），已停止自动导出并保留全部缓存与本地成品快照，未删除。"
+                "请到「⑤ 正文生成」查看失败原因（如接口限流、余额、超时），修复后点「继续生成剩余」补齐，再生成 Word。")
+            st.rerun()
 
     docx_bytes = st.session_state.get(f"docx_{pid_key}")
     if docx_bytes:
@@ -1646,4 +1817,4 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.10 · 预置独立私有云备份仓库 david2178193464-bot/techbid-progress（默认勾选启用，只需配置访问令牌即可生效，导出后自动清理不占仓库）；保留 v1.9 正文本地成品快照多重恢复与 JSON 备份兼容解析、v1.8 审标自动修正、v1.7 模型分层提速 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.11 · 跨标签页总体生成进度条 + 导出完整性门禁：缺节自动补全并自动生成 Word，生成中禁止导出；Word 失败或复检不通过时保留全部缓存与成品快照，仅完整且复检通过后才清理断点；GitHub 云备份新增令牌权限诊断与“测试云端连接”，改为每批上传一次减少冲突 · 保留 v1.10 专用私有备份仓库、v1.9 多重快照恢复、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
