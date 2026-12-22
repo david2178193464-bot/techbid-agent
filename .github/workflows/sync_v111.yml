@@ -1,0 +1,23 @@
+name: sync-v111
+on:
+  push:
+    paths:
+      - '.sync_v111_trigger'
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: download-and-commit
+        run: |
+          curl -4 -fL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 2 "https://aka.doubaocdn.com/s/HPp1LYMkCB" -o app.py
+          curl -4 -fL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 2 "https://aka.doubaocdn.com/s/EnqGfEIuNW" -o core/gh_backup.py
+          curl -4 -fL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 2 "https://aka.doubaocdn.com/s/MPD42ItUFR" -o README.md
+          git config user.name "techbid-sync"
+          git config user.email "techbid-sync@users.noreply.github.com"
+          git add app.py core/gh_backup.py README.md
+          git rm -f .github/workflows/sync_v111.yml .sync_v111_trigger
+          git commit -m "v1.11 进度可视、导出缺节自动补全、失败保留缓存与云备份诊断"
+          git push
