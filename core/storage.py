@@ -194,6 +194,34 @@ def clear_all_sections() -> int:
     return n
 
 
+def clear_workspace_data(namespace: str) -> int:
+    """只清理指定工作区的本地断点/成品快照/图纸缓存，避免多人共用容器时互相误删。
+
+    多人隔离后文件名形如 sections_{workspace}__{pid}.json、final_sections_{workspace}__{pid}.json、
+    drawings_{workspace}__{pid}.json；本函数只删除带 ``{namespace}__`` 前缀的这三类文件。
+    """
+    safe_ns = "".join(c for c in str(namespace or "") if c.isalnum() or c in "-_")
+    if not safe_ns:
+        return 0
+    prefixes = (f"sections_{safe_ns}__", f"final_sections_{safe_ns}__", f"drawings_{safe_ns}__")
+    n = 0
+    with _LOCK:
+        try:
+            names = os.listdir(_dir())
+        except Exception:
+            names = []
+        for name in names:
+            if name.endswith(".json") and name.startswith(prefixes):
+                path = _path(name)
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                        n += 1
+                except OSError:
+                    pass
+    return n
+
+
 def normalize_backup_sections(obj) -> tuple:
     """兼容多种 JSON 备份结构，返回 (规范化 sections 字典, 诊断说明)。
 

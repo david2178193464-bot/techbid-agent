@@ -10,11 +10,13 @@ Streamlit Community Cloud 的容器磁盘是临时的：应用重启、休眠唤
 """
 import base64
 import json
+import re
 import time
 
 import requests
 
 _API = "https://api.github.com"
+_UNSET = object()
 
 
 def _headers(token: str) -> dict:
@@ -58,6 +60,25 @@ def _friendly_error(status: int, text: str, action: str = "访问") -> str:
 
 def _url(repo: str, path: str) -> str:
     return f"{_API}/repos/{repo.strip().strip('/')}/contents/{path.lstrip('/')}"
+
+
+def normalize_workspace_id(workspace: str) -> str:
+    """规范化云端工作区编号：仅保留小写字母、数字、短横线、下划线，最长 24 位。"""
+    ws = re.sub(r"[^a-zA-Z0-9_-]", "", str(workspace or "").strip().lower())
+    return ws[:24]
+
+
+def section_path(workspace: str, pid: str) -> str:
+    """多人隔离的云端断点路径：工作区编号 + 项目 id，每人每项目独立文件。"""
+    ws = normalize_workspace_id(workspace) or "default"
+    safe_pid = re.sub(r"[^a-zA-Z0-9_-]", "", str(pid or "project")) or "project"
+    return f"progress/sections_{ws}__{safe_pid}.json"
+
+
+def legacy_section_path(pid: str) -> str:
+    """v1.12 及以前的共享路径（仅用于兼容清理旧缓存）。"""
+    safe_pid = re.sub(r"[^a-zA-Z0-9_-]", "", str(pid or "project")) or "project"
+    return f"progress/sections_{safe_pid}.json"
 
 
 def test_connection(cfg: dict, timeout: int = 20) -> str:
@@ -159,12 +180,20 @@ def fetch_sections(cfg: dict, path: str, timeout: int = 15) -> tuple:
     return sec, sha
 
 
-def push_sections(cfg: dict, path: str, sections: dict, project: str = "",
-                  local_updated: int = None, timeout: int = 20) -> str:
-    """把当前全部断点写入 GitHub（自动获取 sha 并更新）。成功返回 commit sha。
+_CONFLICT_MSG = (
+    "云端断点版本冲突：该工作区的断点已被其他标签页或设备更新，为防旧内容覆盖新进度，本次上传已取消。"
+    "请刷新页面，或点「🔄 从 GitHub 拉取断点（按时间戳取较新）」同步最新版本后再继续。")
 
-    local_updated 传入本地正文最近更新时间；若云端文件时间戳明显更新（多端同时编辑），
-    则拒绝用较旧本地内容覆盖云端，抛出错误提示先拉取云端最新版本。
+
+def push_sections_meta(cfg: dict, path: str, sections: dict, project: str = "",
+                       local_updated: int = None, timeout: int = 20,
+                       expected_sha=_UNSET) -> dict:
+    """把当前全部断点写入 GitHub，返回 {commit_sha, content_sha, updated}。
+
+    - expected_sha 传入上次读取/写入后云端文件的 blob sha（None 表示预期云端文件尚不存在），
+      写入前校验云端当前 sha 是否一致，防止本标签页/旧会话覆盖其他标签页刚写入的新内容；
+      未传 expected_sha 时保持旧行为（以最新 sha 覆盖，仅做时间戳校验）。
+    - local_updated 传入本地正文最近更新时间；若云端文件时间戳明显更新，拒绝旧内容覆盖。
     """
     clean = {k: v for k, v in (sections or {}).items()
              if isinstance(v, dict) and str(v.get("text") or "").strip()}
@@ -186,6 +215,13 @@ def push_sections(cfg: dict, path: str, sections: dict, project: str = "",
     elif r.status_code not in (404,):
         raise RuntimeError(_friendly_error(r.status_code, r.text, "读取"))
 
+    if expected_sha is not _UNSET:
+        if expected_sha is None:
+            if sha:
+                raise RuntimeError(_CONFLICT_MSG)
+        elif sha != expected_sha:
+            raise RuntimeError(_CONFLICT_MSG)
+
     if local_updated is not None and remote_updated > int(local_updated or 0) + 1:
         raise RuntimeError(
             f"GitHub 云端已有更新版本（云端 {_fmt_ts(remote_updated)} 晚于本地 {_fmt_ts(local_updated)}），"
@@ -196,15 +232,34 @@ def push_sections(cfg: dict, path: str, sections: dict, project: str = "",
         "content": content,
         "branch": cfg["branch"],
     }
-    if sha:
+    if expected_sha is not _UNSET:
+        if expected_sha:
+            body["sha"] = expected_sha
+    elif sha:
         body["sha"] = sha
     r = requests.put(url, headers=headers, json=body, timeout=timeout)
     if r.status_code >= 400:
+        if expected_sha is not _UNSET and r.status_code in (409, 422):
+            raise RuntimeError(_CONFLICT_MSG)
         raise RuntimeError(_friendly_error(r.status_code, r.text, "写入"))
     try:
-        return (r.json().get("commit") or {}).get("sha", "")
+        resp = r.json()
     except Exception:
-        return ""
+        resp = {}
+    new_sha = ((resp.get("content") or {}).get("sha") or (expected_sha if isinstance(expected_sha, str) else sha))
+    return {
+        "commit_sha": (resp.get("commit") or {}).get("sha", ""),
+        "content_sha": new_sha,
+        "updated": payload["updated"],
+    }
+
+
+def push_sections(cfg: dict, path: str, sections: dict, project: str = "",
+                  local_updated: int = None, timeout: int = 20,
+                  expected_sha=_UNSET) -> str:
+    """兼容接口：返回 commit sha（细节见 push_sections_meta）。"""
+    return push_sections_meta(cfg, path, sections, project, local_updated=local_updated,
+                              timeout=timeout, expected_sha=expected_sha)["commit_sha"]
 
 
 def delete_sections(cfg: dict, path: str, timeout: int = 20) -> bool:
@@ -231,7 +286,8 @@ def delete_sections(cfg: dict, path: str, timeout: int = 20) -> bool:
     return True
 
 
-def _list_section_files(cfg: dict, prefix: str = "progress", timeout: int = 15) -> list:
+def _list_section_files(cfg: dict, prefix: str = "progress", timeout: int = 15,
+                        name_prefix: str = "sections_") -> list:
     """列出云端 progress 目录下的分节断点文件，返回 [{name, path, sha, url}]。"""
     r = requests.get(_url(cfg["repo"], prefix.strip("/")), headers=_headers(cfg["token"]),
                      params={"ref": cfg["branch"]}, timeout=timeout)
@@ -247,7 +303,7 @@ def _list_section_files(cfg: dict, prefix: str = "progress", timeout: int = 15) 
         if not isinstance(it, dict) or it.get("type") != "file":
             continue
         name = str(it.get("name") or "")
-        if name.startswith("sections_") and name.endswith(".json"):
+        if name.startswith(name_prefix) and name.endswith(".json"):
             out.append({"name": name, "path": it.get("path") or f"{prefix.strip('/')}/{name}",
                         "sha": it.get("sha"), "url": it.get("url")})
     return out
@@ -291,10 +347,21 @@ def cleanup_stale_sections(cfg: dict, prefix: str = "progress", max_age_days: in
     return deleted
 
 
-def cleanup_all_sections(cfg: dict, prefix: str = "progress", timeout: int = 20) -> list:
-    """删除云端 progress 目录下全部分节断点，返回已删除路径列表。"""
+def cleanup_all_sections(cfg: dict, prefix: str = "progress", timeout: int = 20,
+                         workspace: str = None) -> list:
+    """删除云端分节断点，返回已删除路径列表。
+
+    传 workspace 时只清理该工作区自己的文件（多人隔离，避免误删其他编制人的缓存）；
+    不传时清理全部（仅兼容旧调用/管理员使用）。
+    """
     deleted = []
-    for it in _list_section_files(cfg, prefix, timeout=timeout):
+    name_prefix = "sections_"
+    if workspace:
+        ws = normalize_workspace_id(workspace)
+        if not ws:
+            return []
+        name_prefix = f"sections_{ws}__"
+    for it in _list_section_files(cfg, prefix, timeout=timeout, name_prefix=name_prefix):
         sha = it.get("sha")
         if not sha:
             continue

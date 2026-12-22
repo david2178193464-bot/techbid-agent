@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import zipfile
@@ -30,6 +31,37 @@ import core.tables as tables
 import core.writer as writer
 
 st.set_page_config(page_title="技术标智能编制平台", page_icon="📑", layout="wide")
+
+
+def _init_workspace_id() -> str:
+    """每浏览器会话独立云端工作区编号（多人同时用同一项目也不冲突）。
+
+    首次打开自动生成 w+8 位十六进制编号并写入网址参数 ?ws=...；刷新/收藏该网址
+    可自动回到同一工作区恢复断点；换设备可在左侧粘贴工作区编号切换恢复。
+    """
+    if st.session_state.get("ws_id"):
+        return st.session_state["ws_id"]
+    ws = ""
+    try:
+        ws = gh_backup.normalize_workspace_id(st.query_params.get("ws", ""))
+    except Exception:
+        pass
+    if not ws:
+        ws = "w" + secrets.token_hex(4)
+    st.session_state["ws_id"] = ws
+    try:
+        if str(st.query_params.get("ws", "")) != ws:
+            st.query_params["ws"] = ws
+    except Exception:
+        pass
+    return ws
+
+
+WORKSPACE_ID = _init_workspace_id()
+
+
+def _gh_sha_state_key(path: str) -> str:
+    return "gh_file_sha_" + re.sub(r"[^a-zA-Z0-9]", "_", str(path or ""))
 
 # 界面中文化：替换 Streamlit 文件上传组件的内置英文文案（Upload / Drag and drop / per file）
 st.markdown("""
@@ -59,26 +91,31 @@ _GH_LOCK = threading.Lock()
 
 
 def cleanup_project_cache(pid_to_clear: str, cfg: dict = None, drop_session: bool = True,
-                          clear_final: bool = False) -> dict:
-    """清理指定项目的分节断点缓存（本地 userdata + GitHub 云端）。
+                          clear_final: bool = False, workspace_id: str = None) -> dict:
+    """清理指定项目的分节断点缓存（当前工作区本地 userdata + GitHub 云端）。
 
-    默认只删分节断点（sections_{pid}.json），不删 final_sections_{pid}.json 成品快照；
+    默认只删分节断点（sections_{workspace}__{pid}.json），不删 final_sections 成品快照；
     clear_final=True 时连成品快照一并删除（清空项目/清空全部缓存时使用）。
+    传 workspace_id 时只操作对应工作区的本地/云端文件，避免多人共用容器/仓库时互相误删。
     """
     res = {"local": False, "cloud": False, "final": False, "note": ""}
+    ws = gh_backup.normalize_workspace_id(workspace_id) if workspace_id else ""
+    store_pid = f"{ws}__{pid_to_clear}" if ws else pid_to_clear
     try:
-        res["local"] = bool(storage.clear_sections(pid_to_clear))
+        res["local"] = bool(storage.clear_sections(store_pid))
     except Exception as e:  # noqa
         res["note"] = f"本地清理失败：{e}"
     if clear_final:
         try:
-            res["final"] = bool(storage.clear_final_sections(pid_to_clear))
+            res["final"] = bool(storage.clear_final_sections(store_pid))
         except Exception as e:  # noqa
             res["note"] = (res["note"] + "；" if res["note"] else "") + f"成品快照清理失败：{e}"
     if cfg and cfg.get("on") and cfg.get("repo") and cfg.get("token"):
         try:
             with _GH_LOCK:
-                gh_backup.delete_sections(cfg, f"progress/sections_{pid_to_clear}.json")
+                cloud_path = gh_backup.section_path(ws, pid_to_clear) if ws else gh_backup.legacy_section_path(pid_to_clear)
+                gh_backup.delete_sections(cfg, cloud_path)
+            st.session_state.pop(_gh_sha_state_key(cloud_path), None)
             res["cloud"] = True
         except Exception as e:  # noqa
             res["note"] = (res["note"] + "；" if res["note"] else "") + f"云端清理失败：{e}"
@@ -94,22 +131,23 @@ def cleanup_project_cache(pid_to_clear: str, cfg: dict = None, drop_session: boo
     return res
 
 
-def cleanup_all_cache(cfg: dict = None) -> dict:
-    """清理所有项目的分节断点缓存（本地 + 云端 + 快照）。"""
+def cleanup_all_cache(cfg: dict = None, workspace_id: str = None) -> dict:
+    """清理当前工作区全部项目的分节断点缓存（本地 + 云端 + 快照）。"""
     res = {"local_n": 0, "cloud_paths": [], "note": ""}
+    ws = gh_backup.normalize_workspace_id(workspace_id) if workspace_id else ""
     try:
-        res["local_n"] = storage.clear_all_sections()
+        res["local_n"] = (storage.clear_workspace_data(ws) if ws else storage.clear_all_sections())
     except Exception as e:  # noqa
         res["note"] = f"本地清理失败：{e}"
     if cfg and cfg.get("on") and cfg.get("repo") and cfg.get("token"):
         try:
             with _GH_LOCK:
-                res["cloud_paths"] = gh_backup.cleanup_all_sections(cfg)
+                res["cloud_paths"] = gh_backup.cleanup_all_sections(cfg, workspace=ws or None)
         except Exception as e:  # noqa
             res["note"] = (res["note"] + "；" if res["note"] else "") + f"云端清理失败：{e}"
     st.session_state["sections"] = {}
     for _k in list(st.session_state.keys()):
-        if str(_k).startswith("ta_") or str(_k).startswith("draft_sections_") or str(_k).startswith("export_sections_"):
+        if str(_k).startswith(("ta_", "draft_sections_", "export_sections_", "gh_file_sha_")):
             st.session_state.pop(_k, None)
     return res
 
@@ -137,20 +175,25 @@ def _cloud_section_count(sec: dict) -> int:
                if isinstance(v, dict) and str(v.get("text") or "").strip())
 
 
-def sync_cloud_sections(pid_key: str, sections: dict, cfg: dict, path: str) -> tuple:
+def sync_cloud_sections(pid_key: str, sections: dict, cfg: dict, path: str,
+                        store_pid: str = None) -> tuple:
     """从 GitHub 读取断点并按时间戳智能恢复（返回 (是否改动, 中文提示)）。
 
     规则：
     - 本地为空，或云端 updated 更新时间晚于本地（磁盘断点/成品快照取较新者）→ 用云端版本恢复覆盖；
     - 本地较新或时间相同 → 保留本地正文，只补齐本地缺失的小节，不覆盖本地已有内容；
     - 云端无文件 → 不修改，返回提示。
-    恢复后会同时写入磁盘断点、本地成品快照、会话草稿与导出快照，保证关闭页面后可再次恢复。
+    恢复后会同时写入当前工作区磁盘断点、本地成品快照、会话草稿与导出快照；
+    并把云端文件 blob sha 记入会话，供后续上传做乐观锁校验，防止覆盖其他标签页更新。
     """
+    store_pid = store_pid or pid_key
     remote, _sha, remote_updated = gh_backup.fetch_sections_meta(cfg, path)
+    _sha_key = _gh_sha_state_key(path)
+    st.session_state[_sha_key] = _sha
     remote_clean = {k: dict(v) for k, v in (remote or {}).items()
                     if isinstance(v, dict) and str(v.get("text") or "").strip()}
-    active_meta = storage.load_sections(pid_key)
-    final_meta = storage.load_final_sections(pid_key)
+    active_meta = storage.load_sections(store_pid)
+    final_meta = storage.load_final_sections(store_pid)
     local_updated = max(int(active_meta.get("updated") or 0), int(final_meta.get("updated") or 0))
     local_n = _cloud_section_count(sections)
     if not remote_clean:
@@ -160,8 +203,8 @@ def sync_cloud_sections(pid_key: str, sections: dict, cfg: dict, path: str) -> t
     if local_n == 0 or remote_updated > local_updated:
         sections.clear()
         sections.update(copy.deepcopy(remote_clean))
-        storage.save_all_sections(pid_key, sections)
-        storage.save_final_sections(pid_key, sections)
+        storage.save_all_sections(store_pid, sections)
+        storage.save_final_sections(store_pid, sections)
         _snap = copy.deepcopy(section_snapshot(sections))
         st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap)
         st.session_state[f"export_sections_{pid_key}"] = copy.deepcopy(_snap)
@@ -177,8 +220,8 @@ def sync_cloud_sections(pid_key: str, sections: dict, cfg: dict, path: str) -> t
     after = _cloud_section_count(sections)
     added = max(0, after - before)
     if added > 0:
-        storage.save_all_sections(pid_key, sections)
-        storage.save_final_sections(pid_key, sections)
+        storage.save_all_sections(store_pid, sections)
+        storage.save_final_sections(store_pid, sections)
         st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(section_snapshot(sections))
         st.session_state[f"export_sections_{pid_key}"] = copy.deepcopy(section_snapshot(sections))
         note = (f"☁️ 本地版本较新（本地 {_fmt_cloud_ts(local_updated)}，"
@@ -368,7 +411,8 @@ def render_custom_setup():
     if st.button("💾 保存为当前自定义项目", type="primary"):
         # 新建/替换自定义项目时，清理上一个自定义项目的本地与云端分节缓存
         if st.session_state.get("custom_project") is not None:
-            cleanup_project_cache("custom", globals().get("gh_cfg"), drop_session=True, clear_final=True)
+            cleanup_project_cache("custom", globals().get("gh_cfg"), drop_session=True, clear_final=True,
+                                  workspace_id=WORKSPACE_ID)
             for _k in ("gen_queue_custom", "gen_target_custom", "gen_summary_custom", "gen_err_custom",
                        "docx_custom", "docx_check_custom", "dw_ai_show_custom"):
                 st.session_state.pop(_k, None)
@@ -460,7 +504,7 @@ with st.sidebar:
                 try:
                     st.success(gh_backup.test_connection(gh_cfg))
                     for _k in list(st.session_state.keys()):
-                        if str(_k).startswith("gh_err_") or str(_k).startswith("gh_synced_"):
+                        if str(_k).startswith(("gh_err_", "gh_synced_", "gh_file_sha_")):
                             st.session_state.pop(_k, None)
                 except Exception as e:  # noqa
                     st.error("云端连接失败：" + str(e)[:360])
@@ -486,6 +530,33 @@ with st.sidebar:
             st.session_state["_gh_cleanup_note"] = "过期缓存自动清理未完成：" + str(e)[:120]
     if st.session_state.get("_gh_cleanup_note"):
         st.caption("🧹 " + str(st.session_state["_gh_cleanup_note"]))
+    with st.expander("👥 多人协作（我的云端工作区）", expanded=False):
+        st.caption(f"当前工作区编号：{WORKSPACE_ID}（已自动写入网址 ?ws={WORKSPACE_ID}）")
+        st.caption("多人同时打开同一个项目也不会互相覆盖：每个浏览器首次打开自动分配独立工作区编号，"
+                   "本地缓存与云端断点都按“工作区 + 项目”分别保存。关闭网页后请用带 ?ws=... 的地址重新打开即可自动恢复；"
+                   "换设备或地址参数丢失时，把原工作区编号粘贴到下方切换恢复。")
+        _ws_in = st.text_input("切换到已有工作区编号", key=f"ws_switch_input_{WORKSPACE_ID}",
+                               placeholder="例如 w1a2b3c4d")
+        if st.button("切换工作区并恢复云端断点", key="ws_switch_btn"):
+            _ws_clean = gh_backup.normalize_workspace_id(_ws_in)
+            if not _ws_clean:
+                st.error("请输入有效的工作区编号（字母、数字、短横线或下划线）。")
+            elif _ws_clean == WORKSPACE_ID:
+                st.info("已经是当前工作区，无需切换。")
+            else:
+                st.session_state["ws_id"] = _ws_clean
+                try:
+                    st.query_params["ws"] = _ws_clean
+                except Exception:
+                    pass
+                for _k in list(st.session_state.keys()):
+                    if (str(_k).startswith("gh_synced_") or str(_k).startswith("gh_file_sha_")
+                            or str(_k).startswith(("draft_sections_", "export_sections_", "ta_",
+                                                   "gen_queue_", "gen_target_", "gen_summary_", "gen_err_",
+                                                   "gh_note_", "gh_err_"))):
+                        st.session_state.pop(_k, None)
+                st.session_state.pop("sections", None)
+                st.rerun()
     st.divider()
     st.caption("数据来源：三套真实招标文件——河北金融学院学生宿舍一标段（施工总承包·暗标）、河北交通职业技术学院二标段（工程总承包·暗标）、广元市启明星危险废物渣场地下水污染综合防治工程（施工总承包·明标）的评分办法、编制要求与工程量清单。")
 
@@ -499,6 +570,8 @@ if pid == "custom" and custom is None:
 project = custom if pid == "custom" else kb.get_project(pid)
 
 pid_key = project["id"]
+# 本地断点/成品快照/图纸缓存按“工作区__项目”隔离，避免同一容器内多人互相读到/覆盖对方正文
+STORE_PID = f"{WORKSPACE_ID}__{pid_key}"
 if "sections" not in st.session_state:
     st.session_state["sections"] = {}
 if pid_key not in st.session_state["sections"]:
@@ -509,13 +582,13 @@ sections = st.session_state["sections"][pid_key]
 # 1) 磁盘分节断点；2) 本地成品快照（导出清理/刷新后仍在）；3) 会话顶层快照；4) 上次导出快照。
 # 后台线程刚写完、断线重连、刷新页面、会话嵌套字典意外丢失都能自动恢复。
 try:
-    _disk = storage.load_sections(pid_key).get("sections", {})
+    _disk = storage.load_sections(STORE_PID).get("sections", {})
     if _disk:
         storage.merge_sections(sections, _disk)
 except Exception:
     pass
 try:
-    _final = storage.load_final_sections(pid_key).get("sections", {})
+    _final = storage.load_final_sections(STORE_PID).get("sections", {})
     if _final:
         storage.merge_sections(sections, _final)
 except Exception:
@@ -538,12 +611,12 @@ if section_snapshot(sections):
     except Exception:
         pass
 
-# 可选：GitHub 云端断点自动恢复（每个会话每个项目拉取一次；按时间戳取较新版本）
-_gh_path = f"progress/sections_{pid_key}.json"
-_gh_sync_key = f"gh_synced_{pid_key}_{gh_cfg['repo']}_{gh_cfg['branch']}"
+# 可选：GitHub 云端断点自动恢复（每个会话每个项目拉取一次；按工作区隔离 + 时间戳取较新版本）
+_gh_path = gh_backup.section_path(WORKSPACE_ID, pid_key)
+_gh_sync_key = f"gh_synced_{WORKSPACE_ID}_{pid_key}_{gh_cfg['repo']}_{gh_cfg['branch']}"
 if gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"] and not st.session_state.get(_gh_sync_key):
     try:
-        _changed, _note = sync_cloud_sections(pid_key, sections, gh_cfg, _gh_path)
+        _changed, _note = sync_cloud_sections(pid_key, sections, gh_cfg, _gh_path, store_pid=STORE_PID)
         st.session_state[_gh_sync_key] = True
         st.session_state[f"gh_note_{pid_key}"] = _note
         st.session_state.pop(f"gh_err_{pid_key}", None)
@@ -796,20 +869,20 @@ with t_dwg:
     _sig = "|".join(f"{u.name}:{getattr(u, 'size', None) or len(u.getvalue())}" for u in (up_dwg or []))
     if up_dwg and st.session_state.get(f"dwg_sig_{pid_key}") != _sig:
         new_an = _do_analyze_upload(up_dwg)
-        base_an = project.get("drawings") or storage.load_drawings(pid_key) or None
+        base_an = project.get("drawings") or storage.load_drawings(STORE_PID) or None
         merged = drawings.merge_analyses([base_an, new_an]) if base_an else new_an
         project["drawings"] = merged
         if pid == "custom" and st.session_state.get("custom_project") is not None:
             st.session_state["custom_project"]["drawings"] = merged
         try:
-            storage.save_drawings(pid_key, merged)
+            storage.save_drawings(STORE_PID, merged)
         except Exception:
             pass
         st.session_state[f"dwg_sig_{pid_key}"] = _sig
         st.success(f"图纸解析完成：共 {len(merged.get('files', []))} 个文件、识别图纸 {len(merged.get('sheets', []))} 张，已保存到当前项目。")
         st.rerun()
 
-    an = project.get("drawings") or storage.load_drawings(pid_key) or None
+    an = project.get("drawings") or storage.load_drawings(STORE_PID) or None
     cfg_d = get_api_cfg()
     llm_on_d = bool(cfg_d["api_key"] and cfg_d["base_url"] and cfg_d["model"])
 
@@ -869,7 +942,7 @@ with t_dwg:
                     project["drawings"] = an
                     if pid == "custom" and st.session_state.get("custom_project") is not None:
                         st.session_state["custom_project"]["drawings"] = an
-                    storage.save_drawings(pid_key, an)
+                    storage.save_drawings(STORE_PID, an)
                     st.success("图纸要点提炼完成，已保存并在正文生成时自动引用。")
                     st.rerun()
                 except Exception as e:  # noqa
@@ -877,7 +950,7 @@ with t_dwg:
 
         if st.button("🗑 清除本项目图纸分析数据", key=f"dw_clr_{pid_key}"):
             try:
-                storage.clear_drawings(pid_key)
+                storage.clear_drawings(STORE_PID)
             except Exception:
                 pass
             project.pop("drawings", None)
@@ -945,7 +1018,7 @@ with t_gen:
 
     # 渲染计数前再次对齐磁盘断点（覆盖后台线程刚写入 / 其他标签页写入的内容）
     try:
-        _disk_now = storage.load_sections(pid_key).get("sections", {})
+        _disk_now = storage.load_sections(STORE_PID).get("sections", {})
         if _disk_now:
             storage.merge_sections(sections, _disk_now)
     except Exception:
@@ -1123,15 +1196,20 @@ with t_gen:
                "若断线/刷新，重新打开后只补剩余小节。完整导出 Word 后默认自动清理断点缓存。")
 
     def cloud_push_now():
-        """把当前磁盘断点上传 GitHub；返回错误字符串或 None（主线程每批完成后调用一次）。"""
+        """把当前工作区磁盘断点上传 GitHub（带 SHA 乐观锁）；返回错误字符串或 None。"""
         if not gh_enabled:
             return None
         try:
             with _GH_LOCK:
-                _cur_data = storage.load_sections(pid_key)
+                _cur_data = storage.load_sections(STORE_PID)
                 cur = _cur_data.get("sections", {})
                 _local_updated = int(_cur_data.get("updated") or 0)
-                gh_backup.push_sections(gh_cfg, _gh_path, cur, pid_key, local_updated=_local_updated)
+                _sha_key = _gh_sha_state_key(_gh_path)
+                _expected_sha = st.session_state.get(_sha_key)  # 未同步过时默认 None：仅允许创建新文件，不覆盖未知云端内容
+                _res = gh_backup.push_sections_meta(
+                    gh_cfg, _gh_path, cur, pid_key,
+                    local_updated=_local_updated, expected_sha=_expected_sha)
+                st.session_state[_sha_key] = _res.get("content_sha")
             return None
         except Exception as e:  # noqa
             return str(e)
@@ -1172,6 +1250,7 @@ with t_gen:
 
     def run_batch(todo):
         """生成一小批小节，每节完成即写盘；返回 (完成数, [(uid,错误)], [失败uid])。"""
+        _store_pid = STORE_PID
         show_gen_progress(current_phase_label(), 0, len(todo), global_too=True)
         errs = []
         failed_ids = []
@@ -1186,7 +1265,7 @@ with t_gen:
                     cfg_call["_meta"] = meta
                     text, src = writer.generate_section(project, ch, u, cfg_call)
                     if text and text.strip():
-                        if not storage.save_section(pid_key, u["id"], text, src):
+                        if not storage.save_section(_store_pid, u["id"], text, src):
                             raise RuntimeError("断点写入磁盘失败（存储目录不可写）")
                         return u["id"], text, src, meta
                     last_err = RuntimeError("模型返回空内容")
@@ -1278,7 +1357,7 @@ with t_gen:
         if _draft_now:
             st.session_state[f"draft_sections_{pid_key}"] = _draft_now
             try:
-                storage.save_final_sections(pid_key, sections)
+                storage.save_final_sections(STORE_PID, sections)
             except Exception:
                 pass
         if _failed:
@@ -1315,12 +1394,12 @@ with t_gen:
     with st.expander("💾 已保存正文管理（备份 / 恢复 / 清空）", expanded=False):
         saved = None
         try:
-            saved = storage.load_sections(pid_key)
+            saved = storage.load_sections(STORE_PID)
         except Exception:
             pass
         saved_final = None
         try:
-            saved_final = storage.load_final_sections(pid_key)
+            saved_final = storage.load_final_sections(STORE_PID)
         except Exception:
             pass
         saved_n = sum(1 for v in (saved or {}).get("sections", {}).values() if v.get("text"))
@@ -1338,7 +1417,7 @@ with t_gen:
                     st.success(f"已上传 {session_n} 个小节到 {gh_cfg['repo']}（{gh_cfg['branch']}）。")
             if g2.button("🔄 从 GitHub 拉取断点（按时间戳取较新）", key=f"gh_pull_now_{pid_key}", width="stretch"):
                 try:
-                    _changed, _note = sync_cloud_sections(pid_key, sections, gh_cfg, _gh_path)
+                    _changed, _note = sync_cloud_sections(pid_key, sections, gh_cfg, _gh_path, store_pid=STORE_PID)
                     st.session_state[_gh_sync_key] = True
                     st.session_state.pop(f"gh_err_{pid_key}", None)
                     st.session_state[f"gh_note_{pid_key}"] = _note
@@ -1365,8 +1444,8 @@ with t_gen:
                     storage.merge_sections(sections, sec_norm)
                     st.session_state["sections"][pid_key] = sections
                     merged = section_snapshot(sections)
-                    storage.save_all_sections(pid_key, sections)
-                    storage.save_final_sections(pid_key, sections)
+                    storage.save_all_sections(STORE_PID, sections)
+                    storage.save_final_sections(STORE_PID, sections)
                     st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(merged)
                     st.session_state[f"export_sections_{pid_key}"] = copy.deepcopy(merged)
                     n_ok = len(merged)
@@ -1381,7 +1460,7 @@ with t_gen:
                 st.error(f"恢复失败：{e}")
         if b3.button("🧹 清理本项目分节缓存（本地+云端）", key=f"clear_btn_{pid_key}", width="stretch"):
             _cres = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None,
-                                           drop_session=False, clear_final=True)
+                                           drop_session=False, clear_final=True, workspace_id=WORKSPACE_ID)
             st.session_state["sections"][pid_key] = {}
             st.session_state.pop(f"draft_sections_{pid_key}", None)
             st.session_state.pop(f"export_sections_{pid_key}", None)
@@ -1397,11 +1476,11 @@ with t_gen:
             else:
                 st.success("已清理本项目本地分节断点、成品快照" + ("和云端断点文件" if gh_enabled else "") + "。")
             st.rerun()
-        with st.expander("🧹 清空所有历史缓存（本地 + 云端）", expanded=False):
-            st.caption("删除所有项目的分节断点与本地成品快照，不影响已经下载到电脑的 Word 技术标。")
-            _confirm_all = st.checkbox("我确认清空所有项目的本地与云端分节缓存", key=f"confirm_clear_all_{pid_key}")
-            if st.button("清空全部历史缓存", disabled=not _confirm_all, key=f"clear_all_btn_{pid_key}"):
-                _cres_all = cleanup_all_cache(gh_cfg if gh_enabled else None)
+        with st.expander("🧹 清空当前工作区历史缓存（本地 + 云端）", expanded=False):
+            st.caption("只删除当前工作区所有项目的分节断点、本地成品快照与图纸缓存，不影响其他编制人的工作区，也不影响已经下载到电脑的 Word 技术标。")
+            _confirm_all = st.checkbox("我确认清空当前工作区的本地与云端分节缓存", key=f"confirm_clear_all_{pid_key}")
+            if st.button("清空当前工作区历史缓存", disabled=not _confirm_all, key=f"clear_all_btn_{pid_key}"):
+                _cres_all = cleanup_all_cache(gh_cfg if gh_enabled else None, workspace_id=WORKSPACE_ID)
                 st.session_state[queue_key] = []
                 st.session_state[target_key] = []
                 st.session_state.pop(summary_key, None)
@@ -1444,7 +1523,7 @@ with t_gen:
                     ns = "manual" if new_text else item.get("source", "")
                     sections[u["id"]] = {"text": new_text, "source": ns}
                     try:
-                        storage.save_section(pid_key, u["id"], new_text, ns)
+                        storage.save_section(STORE_PID, u["id"], new_text, ns)
                     except Exception:
                         pass
                     _snap_edit = section_snapshot(sections)
@@ -1452,14 +1531,14 @@ with t_gen:
                         st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap_edit)
                         st.session_state[f"export_sections_{pid_key}"] = copy.deepcopy(_snap_edit)
                         try:
-                            storage.save_final_sections(pid_key, sections)
+                            storage.save_final_sections(STORE_PID, sections)
                         except Exception:
                             pass
                     else:
                         st.session_state.pop(f"draft_sections_{pid_key}", None)
                         st.session_state.pop(f"export_sections_{pid_key}", None)
                         try:
-                            storage.clear_final_sections(pid_key)
+                            storage.clear_final_sections(STORE_PID)
                         except Exception:
                             pass
 
@@ -1571,13 +1650,13 @@ with t_check:
         """导出前把全部备份层合并进会话，返回 (各来源诊断, 非空正文节数)。"""
         _diag = {}
         try:
-            _d = storage.load_sections(pid_key).get("sections", {})
+            _d = storage.load_sections(STORE_PID).get("sections", {})
             _diag["磁盘断点"] = _count_filled(_d)
             storage.merge_sections(sections, _d)
         except Exception:
             _diag["磁盘断点"] = 0
         try:
-            _f = storage.load_final_sections(pid_key).get("sections", {})
+            _f = storage.load_final_sections(STORE_PID).get("sections", {})
             _diag["本地成品快照"] = _count_filled(_f)
             storage.merge_sections(sections, _f)
         except Exception:
@@ -1599,7 +1678,8 @@ with t_check:
         _filled = _count_filled(sections)
         if _filled < total_u and gh_enabled:
             try:
-                _rem_exp, _ = gh_backup.fetch_sections(gh_cfg, _gh_path)
+                _rem_exp, _rem_sha, _ = gh_backup.fetch_sections_meta(gh_cfg, _gh_path)
+                st.session_state[_gh_sha_state_key(_gh_path)] = _rem_sha
                 _diag["云端断点"] = _count_filled(_rem_exp) if isinstance(_rem_exp, dict) else 0
                 if _rem_exp:
                     storage.merge_sections(sections, _rem_exp)
@@ -1611,7 +1691,7 @@ with t_check:
             _snap_now = section_snapshot(sections)
             st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap_now)
             try:
-                storage.save_final_sections(pid_key, sections)
+                storage.save_final_sections(STORE_PID, sections)
             except Exception:
                 pass
         return _diag, _filled
@@ -1709,14 +1789,15 @@ with t_check:
             st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap_export)
             st.session_state["sections"][pid_key] = sections
             try:
-                storage.save_final_sections(pid_key, sections)
+                storage.save_final_sections(STORE_PID, sections)
             except Exception:
                 pass
             st.session_state[export_pending_key] = False
             st.session_state.pop(export_pending_note_key, None)
             _fixed_n = audit_report["fixed_count"] if audit_report else 0
             if clean_after_export:
-                _clean_res = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None, drop_session=False)
+                _clean_res = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None,
+                                                   drop_session=False, workspace_id=WORKSPACE_ID)
                 st.session_state[queue_key] = []
                 st.session_state[target_key] = []
                 _note = f"✅ 已生成完整技术标 Word（全部 {total_u} 节齐全），自动审标修正 {_fixed_n} 项，并清理本地 {filled_now} 个分节断点缓存"
@@ -1875,4 +1956,4 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.12 · 云端断点自动恢复升级：打开/刷新/切换项目时自动读取 GitHub 断点并按时间戳取较新版本恢复（云端较新自动覆盖本地并写入成品快照与会话草稿，本地较新保留本地并补缺），写入前校验时间戳拒绝旧版本覆盖新版本，读取失败不阻塞页面且不重复请求，测试连接成功后自动重试；保留 v1.11 跨标签页总体进度条、导出缺节自动补全、Word 失败/复检不通过保留缓存、云端连接诊断与每批上传 · 保留 v1.10 专用私有备份仓库、v1.9 多重快照恢复、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.13 · 多人协作防冲突升级：每个浏览器自动分配独立云端工作区编号（写入网址 ?ws=...，支持复制编号切换恢复），本地断点/成品快照/图纸缓存与云端断点均按“工作区 + 项目”隔离，多人同时打开同一项目也互不覆盖；上传前校验云端文件 SHA + 时间戳双重乐观锁，检测到其他标签页或设备已更新则拒绝旧版本覆盖并提示先拉取；清理缓存只清当前工作区，不误删他人数据；保留 v1.12 自动云恢复、v1.11 跨标签页进度条/导出缺节自动补全/失败保留缓存、v1.10 专用私有备份仓库、v1.9 多重快照恢复、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
