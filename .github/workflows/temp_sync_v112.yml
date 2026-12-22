@@ -1,0 +1,28 @@
+name: temp-sync-v112
+on:
+  push:
+    paths:
+      - .github/workflows/temp_sync_v112.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Download updated files
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/eHZmr7eNdU" -o app.py
+          curl -fsSL "https://aka.doubaocdn.com/s/t5y6Szxo34" -o core/gh_backup.py
+          curl -fsSL "https://aka.doubaocdn.com/s/mJKIvmVtGL" -o README.md
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app.py core/gh_backup.py README.md
+          if git diff --cached --quiet; then echo "no changes"; else git commit -m "feat: v1.12 云端断点自动恢复、时间戳取较新与防旧版本覆盖"; git push; fi
