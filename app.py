@@ -125,6 +125,69 @@ def section_snapshot(sections: dict) -> dict:
             if isinstance(v, dict) and str(v.get("text") or "").strip()}
 
 
+def _fmt_cloud_ts(ts) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts or 0)))
+    except Exception:
+        return "未知时间"
+
+
+def _cloud_section_count(sec: dict) -> int:
+    return sum(1 for v in (sec or {}).values()
+               if isinstance(v, dict) and str(v.get("text") or "").strip())
+
+
+def sync_cloud_sections(pid_key: str, sections: dict, cfg: dict, path: str) -> tuple:
+    """从 GitHub 读取断点并按时间戳智能恢复（返回 (是否改动, 中文提示)）。
+
+    规则：
+    - 本地为空，或云端 updated 更新时间晚于本地（磁盘断点/成品快照取较新者）→ 用云端版本恢复覆盖；
+    - 本地较新或时间相同 → 保留本地正文，只补齐本地缺失的小节，不覆盖本地已有内容；
+    - 云端无文件 → 不修改，返回提示。
+    恢复后会同时写入磁盘断点、本地成品快照、会话草稿与导出快照，保证关闭页面后可再次恢复。
+    """
+    remote, _sha, remote_updated = gh_backup.fetch_sections_meta(cfg, path)
+    remote_clean = {k: dict(v) for k, v in (remote or {}).items()
+                    if isinstance(v, dict) and str(v.get("text") or "").strip()}
+    active_meta = storage.load_sections(pid_key)
+    final_meta = storage.load_final_sections(pid_key)
+    local_updated = max(int(active_meta.get("updated") or 0), int(final_meta.get("updated") or 0))
+    local_n = _cloud_section_count(sections)
+    if not remote_clean:
+        return False, f"☁️ 已连接 GitHub 云备份（{cfg['repo']}），云端暂无该项目的断点备份，继续使用本地缓存"
+    cloud_n = len(remote_clean)
+    remote_updated = int(remote_updated or 0)
+    if local_n == 0 or remote_updated > local_updated:
+        sections.clear()
+        sections.update(copy.deepcopy(remote_clean))
+        storage.save_all_sections(pid_key, sections)
+        storage.save_final_sections(pid_key, sections)
+        _snap = copy.deepcopy(section_snapshot(sections))
+        st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap)
+        st.session_state[f"export_sections_{pid_key}"] = copy.deepcopy(_snap)
+        if local_n == 0:
+            note = (f"☁️ 检测到云端历史断点：已自动从 GitHub 恢复 {cloud_n} 个小节"
+                    f"（云端更新时间 {_fmt_cloud_ts(remote_updated)}），可继续生成或直接导出 Word")
+        else:
+            note = (f"☁️ 云端备份更新时间较新（云端 {_fmt_cloud_ts(remote_updated)}，"
+                    f"本地 {_fmt_cloud_ts(local_updated)}），已自动用云端版本恢复 {cloud_n} 个小节")
+        return True, note
+    before = local_n
+    storage.merge_sections(sections, remote_clean)
+    after = _cloud_section_count(sections)
+    added = max(0, after - before)
+    if added > 0:
+        storage.save_all_sections(pid_key, sections)
+        storage.save_final_sections(pid_key, sections)
+        st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(section_snapshot(sections))
+        st.session_state[f"export_sections_{pid_key}"] = copy.deepcopy(section_snapshot(sections))
+        note = (f"☁️ 本地版本较新（本地 {_fmt_cloud_ts(local_updated)}，"
+                f"云端 {_fmt_cloud_ts(remote_updated)}），已保留本地正文并补齐云端中缺失的 {added} 个小节")
+        return True, note
+    return False, (f"☁️ 本地版本较新或一致（本地 {_fmt_cloud_ts(local_updated)}，"
+                   f"云端 {_fmt_cloud_ts(remote_updated)}），已保留本地正文（共 {local_n} 节，云端 {cloud_n} 节已核对）")
+
+
 def fmt_pages(x):
     return f"{x:g}"
 
@@ -397,12 +460,15 @@ with st.sidebar:
                 try:
                     st.success(gh_backup.test_connection(gh_cfg))
                     for _k in list(st.session_state.keys()):
-                        if str(_k).startswith("gh_err_"):
+                        if str(_k).startswith("gh_err_") or str(_k).startswith("gh_synced_"):
                             st.session_state.pop(_k, None)
                 except Exception as e:  # noqa
                     st.error("云端连接失败：" + str(e)[:360])
                     st.caption("提示：私有/公开不影响权限；403 多半是细粒度令牌没有给 techbid-progress 的 Contents 读写权限，"
                                "或令牌未选中该仓库。修改权限后无需重启，直接再点一次测试即可。")
+        if gh_enabled:
+            st.caption("自动恢复提示：关闭网页/重启后想自动从云端接续，需把访问令牌写入 Streamlit Secrets（[github] token=...），"
+                       "再打开页面即可免粘贴自动拉取；否则重开页面需先重新粘贴令牌，再自动拉取。")
         if gh_enabled:
             if st.button("🧹 立即清理 7 天前过期云端缓存", key="gh_stale_btn"):
                 try:
@@ -472,23 +538,19 @@ if section_snapshot(sections):
     except Exception:
         pass
 
-# 可选：GitHub 云端断点恢复（每个会话每个项目拉取一次）
+# 可选：GitHub 云端断点自动恢复（每个会话每个项目拉取一次；按时间戳取较新版本）
 _gh_path = f"progress/sections_{pid_key}.json"
 _gh_sync_key = f"gh_synced_{pid_key}_{gh_cfg['repo']}_{gh_cfg['branch']}"
 if gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"] and not st.session_state.get(_gh_sync_key):
     try:
-        _remote, _ = gh_backup.fetch_sections(gh_cfg, _gh_path)
-        _before = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
-        if _remote:
-            storage.merge_sections(sections, _remote)
-            storage.save_all_sections(pid_key, sections)
-        _after = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
+        _changed, _note = sync_cloud_sections(pid_key, sections, gh_cfg, _gh_path)
         st.session_state[_gh_sync_key] = True
-        st.session_state[f"gh_note_{pid_key}"] = (
-            f"已从 GitHub 云备份恢复 {_after - _before} 个小节（{gh_cfg['repo']}）" if _after > _before else
-            f"已连接 GitHub 云备份（{gh_cfg['repo']}），云端暂无更多断点")
+        st.session_state[f"gh_note_{pid_key}"] = _note
         st.session_state.pop(f"gh_err_{pid_key}", None)
     except Exception as e:  # noqa
+        # 失败也标记本会话已尝试，避免每次点击操作都重复请求 GitHub 拖慢页面；
+        # 修复令牌后点侧栏「测试云端连接」会清空标记并自动重试。
+        st.session_state[_gh_sync_key] = True
         st.session_state[f"gh_err_{pid_key}"] = str(e)
 
 # --------------------------------------------------------------------------- #
@@ -931,7 +993,7 @@ with t_gen:
             st.caption("排查：左侧「☁️ 断点云备份」→ 点「🔌 测试云端连接」；确认细粒度令牌选中 techbid-progress 且 Contents 为 Read and write；"
                        "私有/公开不影响权限。未修好也不影响正文生成，本地成品快照与 JSON 备份会继续保护正文。")
     elif st.session_state.get(f"gh_note_{pid_key}"):
-        st.caption("☁️ " + st.session_state.get(f"gh_note_{pid_key}"))
+        st.caption(str(st.session_state.get(f"gh_note_{pid_key}")))
 
     queue_key = f"gen_queue_{pid_key}"
     err_key = f"gen_err_{pid_key}"
@@ -1066,8 +1128,10 @@ with t_gen:
             return None
         try:
             with _GH_LOCK:
-                cur = storage.load_sections(pid_key).get("sections", {})
-                gh_backup.push_sections(gh_cfg, _gh_path, cur, pid_key)
+                _cur_data = storage.load_sections(pid_key)
+                cur = _cur_data.get("sections", {})
+                _local_updated = int(_cur_data.get("updated") or 0)
+                gh_backup.push_sections(gh_cfg, _gh_path, cur, pid_key, local_updated=_local_updated)
             return None
         except Exception as e:  # noqa
             return str(e)
@@ -1272,20 +1336,14 @@ with t_gen:
                     st.error("云备份失败：" + _gerr)
                 else:
                     st.success(f"已上传 {session_n} 个小节到 {gh_cfg['repo']}（{gh_cfg['branch']}）。")
-            if g2.button("🔄 从 GitHub 拉取断点", key=f"gh_pull_now_{pid_key}", width="stretch"):
+            if g2.button("🔄 从 GitHub 拉取断点（按时间戳取较新）", key=f"gh_pull_now_{pid_key}", width="stretch"):
                 try:
-                    _rem, _ = gh_backup.fetch_sections(gh_cfg, _gh_path)
-                    if _rem:
-                        n_before = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
-                        storage.merge_sections(sections, _rem)
-                        storage.save_all_sections(pid_key, sections)
-                        storage.save_final_sections(pid_key, sections)
-                        st.session_state[f"draft_sections_{pid_key}"] = section_snapshot(sections)
-                        n_after = sum(1 for v in sections.values() if isinstance(v, dict) and v.get("text"))
-                        st.success(f"云端拉取完成：新增 {n_after - n_before} 节（云端共 {len(_rem)} 节）。")
-                        st.rerun()
-                    else:
-                        st.info("云端还没有该项目的断点文件。")
+                    _changed, _note = sync_cloud_sections(pid_key, sections, gh_cfg, _gh_path)
+                    st.session_state[_gh_sync_key] = True
+                    st.session_state.pop(f"gh_err_{pid_key}", None)
+                    st.session_state[f"gh_note_{pid_key}"] = _note
+                    st.session_state[restore_note_key] = _note
+                    st.rerun()
                 except Exception as e:  # noqa
                     st.error(f"拉取失败：{e}")
         else:
@@ -1817,4 +1875,4 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.11 · 跨标签页总体生成进度条 + 导出完整性门禁：缺节自动补全并自动生成 Word，生成中禁止导出；Word 失败或复检不通过时保留全部缓存与成品快照，仅完整且复检通过后才清理断点；GitHub 云备份新增令牌权限诊断与“测试云端连接”，改为每批上传一次减少冲突 · 保留 v1.10 专用私有备份仓库、v1.9 多重快照恢复、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.12 · 云端断点自动恢复升级：打开/刷新/切换项目时自动读取 GitHub 断点并按时间戳取较新版本恢复（云端较新自动覆盖本地并写入成品快照与会话草稿，本地较新保留本地并补缺），写入前校验时间戳拒绝旧版本覆盖新版本，读取失败不阻塞页面且不重复请求，测试连接成功后自动重试；保留 v1.11 跨标签页总体进度条、导出缺节自动补全、Word 失败/复检不通过保留缓存、云端连接诊断与每批上传 · 保留 v1.10 专用私有备份仓库、v1.9 多重快照恢复、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")

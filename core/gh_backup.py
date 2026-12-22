@@ -4,7 +4,7 @@
 Streamlit Community Cloud 的容器磁盘是临时的：应用重启、休眠唤醒或代码重新部署后，
 服务器上的 userdata/ 会被清空。启用本模块后：
 - 每完成 1 个小节，就把当前全部断点上传到指定仓库（默认主站仓库之外的独立私有仓库）；
-- 重新打开页面时，自动从该仓库恢复断点，与本地/会话内容合并（已有内容不覆盖）；
+- 重新打开页面/切换项目时，自动读取云端最新断点并按时间戳与本地合并（云端较新则自动恢复，本地较新则保留本地并补齐缺失）；
 - 分节断点只是临时缓存：完整导出技术标 Word 后自动删除对应文件，7 天前未更新的
   过期文件也会自动清理，避免多人长期使用占满仓库。
 """
@@ -112,28 +112,60 @@ def test_connection(cfg: dict, timeout: int = 20) -> str:
     return f"云端连接成功：仓库 {repo}（{visibility}）分支 {branch} 可读写，访问令牌 Contents 权限正常。"
 
 
-def fetch_sections(cfg: dict, path: str, timeout: int = 15) -> tuple:
-    """从 GitHub 读取断点文件。返回 (sections dict, sha)；文件不存在返回 ({}, None)。"""
-    r = requests.get(_url(cfg["repo"], path), headers=_headers(cfg["token"]),
-                     params={"ref": cfg["branch"]}, timeout=timeout)
-    if r.status_code == 404:
-        return {}, None
-    if r.status_code >= 400:
-        raise RuntimeError(_friendly_error(r.status_code, r.text, "读取"))
-    j = r.json()
-    if isinstance(j, list):
-        raise RuntimeError("备份路径是目录，请把路径写到具体文件")
+def _fmt_ts(ts) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts)))
+    except Exception:
+        return "未知时间"
+
+
+def _decode_remote(r) -> tuple:
+    """解析 contents 接口响应，返回 (sections dict, sha, updated 时间戳)。"""
+    j = r.json() if isinstance(r.json(), dict) else {}
     raw = base64.b64decode(j.get("content", "") or "", validate=False)
     try:
         obj = json.loads(raw.decode("utf-8"))
     except Exception:
         obj = {}
     sec = obj.get("sections", obj) if isinstance(obj, dict) else {}
-    return (sec if isinstance(sec, dict) else {}), j.get("sha")
+    updated = obj.get("updated") if isinstance(obj, dict) else 0
+    try:
+        updated = int(updated or 0)
+    except Exception:
+        updated = 0
+    return (sec if isinstance(sec, dict) else {}), j.get("sha"), updated
 
 
-def push_sections(cfg: dict, path: str, sections: dict, project: str = "", timeout: int = 20) -> str:
-    """把当前全部断点写入 GitHub（自动获取 sha 并更新）。成功返回 commit sha。"""
+def fetch_sections_meta(cfg: dict, path: str, timeout: int = 15) -> tuple:
+    """从 GitHub 读取断点文件与元信息。返回 (sections dict, sha, updated 时间戳)。
+
+    文件不存在返回 ({}, None, 0)。
+    """
+    r = requests.get(_url(cfg["repo"], path), headers=_headers(cfg["token"]),
+                     params={"ref": cfg["branch"]}, timeout=timeout)
+    if r.status_code == 404:
+        return {}, None, 0
+    if r.status_code >= 400:
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "读取"))
+    j = r.json()
+    if isinstance(j, list):
+        raise RuntimeError("备份路径是目录，请把路径写到具体文件")
+    return _decode_remote(r)
+
+
+def fetch_sections(cfg: dict, path: str, timeout: int = 15) -> tuple:
+    """从 GitHub 读取断点文件。返回 (sections dict, sha)；文件不存在返回 ({}, None)。"""
+    sec, sha, _updated = fetch_sections_meta(cfg, path, timeout=timeout)
+    return sec, sha
+
+
+def push_sections(cfg: dict, path: str, sections: dict, project: str = "",
+                  local_updated: int = None, timeout: int = 20) -> str:
+    """把当前全部断点写入 GitHub（自动获取 sha 并更新）。成功返回 commit sha。
+
+    local_updated 传入本地正文最近更新时间；若云端文件时间戳明显更新（多端同时编辑），
+    则拒绝用较旧本地内容覆盖云端，抛出错误提示先拉取云端最新版本。
+    """
     clean = {k: v for k, v in (sections or {}).items()
              if isinstance(v, dict) and str(v.get("text") or "").strip()}
     payload = {"project": project, "sections": clean, "updated": int(time.time())}
@@ -143,11 +175,21 @@ def push_sections(cfg: dict, path: str, sections: dict, project: str = "", timeo
     headers = _headers(cfg["token"])
 
     sha = None
+    remote_updated = 0
     r = requests.get(url, headers=headers, params={"ref": cfg["branch"]}, timeout=timeout)
     if r.status_code == 200:
-        sha = r.json().get("sha")
+        try:
+            sha = r.json().get("sha")
+            _, _, remote_updated = _decode_remote(r)
+        except Exception:
+            pass
     elif r.status_code not in (404,):
         raise RuntimeError(_friendly_error(r.status_code, r.text, "读取"))
+
+    if local_updated is not None and remote_updated > int(local_updated or 0) + 1:
+        raise RuntimeError(
+            f"GitHub 云端已有更新版本（云端 {_fmt_ts(remote_updated)} 晚于本地 {_fmt_ts(local_updated)}），"
+            "已拒绝用较旧本地内容覆盖云端。请刷新页面或点「从 GitHub 拉取断点」获取云端最新版本后再继续。")
 
     body = {
         "message": f"chore: 同步技术标正文断点（{project or 'project'}，{len(clean)} 节）",
