@@ -107,6 +107,22 @@
 
 验证：模拟 2 节生成后清空会话嵌套 `sections`、删除断点与导出快照，仍能从草稿/成品快照恢复并导出；模拟全新会话（刷新/重启）仅靠本地成品快照即可恢复并再次导出；构造 5 种 JSON 结构均解析成功；无正文场景正确拦截并输出各来源诊断。
 
+## ☁️ 云端断点备份专用仓库启用说明（v1.10）
+
+已创建独立的私有备份仓库：`david2178193464-bot/techbid-progress`（与主站仓库完全分离，推送备份不会触发 Streamlit 重新部署）。
+
+1. 平台已将备份仓库预填为 `david2178193464-bot/techbid-progress`、分支 `main`，并默认勾选“启用云端断点备份”，只差访问令牌；
+2. 在 GitHub 获取**细粒度访问令牌（Fine-grained personal access token）**：仅选择备份仓库 `techbid-progress`，仓库权限只给 **Contents（内容）Read and write**，不要勾选主站仓库 `techbid-agent`；
+3. 推荐把令牌写入 Streamlit Cloud 的 App → Settings → Secrets（应用级保存，刷新不丢）：
+   ```toml
+   [github]
+   repo = "david2178193464-bot/techbid-progress"
+   branch = "main"
+   token = "github_pat_你的令牌"
+   ```
+4. 也可以临时在左侧「☁️ 断点云备份 → 访问令牌」粘贴令牌（仅当前浏览器会话有效，刷新后需重填）；
+5. 生效后每生成一节自动上传 `progress/sections_{项目}.json`，断线/重启自动恢复；完整导出 Word 后自动删除对应云端断点，7 天前过期断点也会自动清理。
+
 ---
 
 ## 🧠 内置知识底座（来自三套真实标的）

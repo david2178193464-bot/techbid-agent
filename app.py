@@ -365,14 +365,17 @@ with st.sidebar:
     with st.expander("☁️ 断点云备份（可选 · GitHub 私有仓库）", expanded=False):
         st.caption("分节断点只是临时缓存：生成时逐节上传 GitHub 以便中断续跑；完整导出 Word 成功后默认自动删除对应云端文件，"
                    "7 天前未更新的过期断点也会自动清理，不会长期占用仓库。")
+        st.caption("已预置专用私有备份仓库：david2178193464-bot/techbid-progress（与主站仓库分离，不会触发重新部署）。")
         try:
             _gh_sec = dict(st.secrets.get("github", {}))
         except Exception:
             _gh_sec = {}
         if "gh_repo" not in st.session_state:
-            st.session_state["gh_repo"] = _gh_sec.get("repo", "")
+            st.session_state["gh_repo"] = _gh_sec.get("repo") or "david2178193464-bot/techbid-progress"
         if "gh_branch" not in st.session_state:
             st.session_state["gh_branch"] = _gh_sec.get("branch", "main")
+        if "gh_on" not in st.session_state:
+            st.session_state["gh_on"] = True
         gh_on = st.checkbox("启用云端断点备份", key="gh_on")
         gh_repo = st.text_input("备份仓库（所有者/仓库名，必须为私有仓库）", key="gh_repo",
                                 placeholder="填写：你的用户名/仓库名")
@@ -1643,4 +1646,4 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.9 · 正文本地成品快照双重备份：每批生成后同步保存会话顶层快照与本地成品快照（单文件覆盖、不占 GitHub 仓库），导出清理断点后刷新页面/会话嵌套数据丢失也能自动恢复；JSON 备份恢复兼容多种结构并输出诊断信息；保留 v1.8 审标自动修正、v1.7 模型分层提速与智能分批并发 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.10 · 预置独立私有云备份仓库 david2178193464-bot/techbid-progress（默认勾选启用，只需配置访问令牌即可生效，导出后自动清理不占仓库）；保留 v1.9 正文本地成品快照多重恢复与 JSON 备份兼容解析、v1.8 审标自动修正、v1.7 模型分层提速 · 仅用于内部技术标编制辅助")
