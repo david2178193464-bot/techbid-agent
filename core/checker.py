@@ -10,7 +10,7 @@ from docx.oxml.ns import qn
 SENSITIVE_PATTERNS = [
     (r"[\u4e00-\u9fa5]{2,10}(?:有限公司|有限责任公司|股份有限公司)", "企业名称"),
     (r"[\u4e00-\u9fa5]{2,10}(?:建设集团|集团公司|建工集团|工程局)", "企业简称"),
-    (r"(?:中铁|中建|中冶|中交|中国电建|中国能建)[\u4e00-\u9fa5]{0,8}", "企业简称"),
+    (r"(?:中铁|中建|中冶|中交|中国电建|中国能建)(?:[一二三四五六七八九十0-9]{0,4}(?:局|集团|公司|股份))", "企业简称"),
     (r"我公司|本公司|我单位", "自称性表述"),
     (r"(?:法定代表人|授权代表|项目经理|项目负责人|技术负责人)[：:]\s*[\u4e00-\u9fa5]{2,4}", "人员姓名"),
     (r"（盖章）|投标人名称[：:]?", "投标人标识"),
@@ -102,6 +102,36 @@ def _para_attr(para, attr):
         if v is not None:
             return v
     return None
+
+
+def _word_wrap_on(para) -> bool:
+    """段落是否启用“允许西文在单词中间换行”（w:wordWrap 未关闭即视为启用）。"""
+    pPr = para._p.pPr
+    if pPr is not None:
+        el = pPr.find(qn("w:wordWrap"))
+        if el is not None:
+            return str(el.get(qn("w:val"), "1")).lower() not in ("0", "false", "off")
+    for st in _style_chain(para.style):
+        spPr = st.element.find(qn("w:pPr"))
+        if spPr is not None:
+            el = spPr.find(qn("w:wordWrap"))
+            if el is not None:
+                return str(el.get(qn("w:val"), "1")).lower() not in ("0", "false", "off")
+    return True
+
+
+def _ascii_punct_hits(texts) -> list:
+    """返回中文语境下英文标点（含非小数点英文句点）的上下文列表。"""
+    hits = []
+    for t in texts:
+        for m in re.finditer(r"[,;:!?()\[\]{}\"']", t or ""):
+            hits.append(t[max(0, m.start() - 10):m.end() + 10])
+        for m in re.finditer(r"\.", t or ""):
+            l = t[m.start() - 1] if m.start() > 0 else ""
+            r = t[m.end()] if m.end() < len(t) else ""
+            if not (l.isdigit() and r.isdigit()):
+                hits.append(t[max(0, m.start() - 10):m.end() + 10])
+    return hits
 
 
 def _line_spacing(para):
@@ -454,12 +484,33 @@ def check_docx(data, company_names=None, person_names=None, page_limit=None, is_
     else:
         add("段前段后不设空行", "fail", f"{sp_bad} 个段落设置了段前/段后间距", sp_samples)
 
-    # ---- 8. 段首空格 ----
-    spc = [p.text.strip()[:24] for p in body_paras if p.text[:1] in (" ", "\u3000", "\xa0", "\t")]
-    if not spc:
-        add("段首不得有空格", "pass", "未发现以空格开头的段落")
+    # ---- 8. 全文不得有空格（含正文、标题、表格）----
+    space_hits = []
+    for p in body_paras + table_paras:
+        for m in re.finditer(r"[ \t\u3000\xa0]", p.text):
+            space_hits.append(p.text[max(0, m.start() - 10):m.end() + 10].replace(" ", "␠"))
+    if not space_hits:
+        add("不得有空格（全文）", "pass", "正文、标题及表格内均未发现空格")
     else:
-        add("段首不得有空格", "fail", f"{len(spc)} 个段落以空格开头", spc[:5])
+        add("不得有空格（全文）", "fail", f"发现 {len(space_hits)} 处空格（暗标要求不得有空格）", space_hits[:12])
+
+    # ---- 8-2. 孤行控制必须关闭 ----
+    widow_bad = []
+    for p in body_paras + table_paras:
+        if _para_attr(p, "widow_control") is not False:
+            widow_bad.append(f"“{p.text.strip()[:24]}” 孤行控制未关闭")
+    if not widow_bad:
+        add("孤行控制关闭", "pass", "正文及表格段落均已关闭孤行控制")
+    else:
+        add("孤行控制关闭", "fail", f"{len(widow_bad)} 个段落未关闭孤行控制", widow_bad[:8])
+
+    # ---- 8-3. 允许西文在单词中间换行 ----
+    wrap_bad = [f"“{p.text.strip()[:24]}” 未启用允许西文在单词中间换行"
+                for p in body_paras + table_paras if not _word_wrap_on(p)]
+    if not wrap_bad:
+        add("允许西文在单词中间换行", "pass", "正文及表格段落均已启用允许西文在单词中间换行")
+    else:
+        add("允许西文在单词中间换行", "fail", f"{len(wrap_bad)} 个段落未启用允许西文在单词中间换行", wrap_bad[:8])
 
     # ---- 9. 页眉页脚和页码 ----
     hf_bad = []
@@ -484,16 +535,15 @@ def check_docx(data, company_names=None, person_names=None, page_limit=None, is_
         add("不得设置目录", "pass", "未检测到目录域或目录样式")
 
     # ---- 11. 中文标点 ----
-    cjk = r"\u4e00-\u9fa5"
-    bad_punct = re.findall(rf"(?:[{cjk}][,;:!?]|[,;:!?][{cjk}]|\([^()]*[{cjk}][^()]*\))", all_text)
+    bad_punct = _ascii_punct_hits([p.text for p in body_paras + table_paras])
     if not bad_punct:
-        add("中文标点", "pass", "未发现中文语境下的英文标点")
+        add("中文标点", "pass", "未发现英文标点（逗号、句号、分号、冒号、括号、引号等均为中文标点）")
     else:
         uniq = []
         for s in bad_punct:
             if s not in uniq:
                 uniq.append(s)
-        add("中文标点", "warn", f"发现 {len(bad_punct)} 处疑似英文标点（请人工确认）", uniq[:8])
+        add("中文标点", "fail", f"发现 {len(bad_punct)} 处英文标点（暗标要求全部使用中文标点）", uniq[:12])
 
     # ---- 12. 敏感信息 / 身份信息 ----
     found = []

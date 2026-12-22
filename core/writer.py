@@ -10,7 +10,7 @@ SYSTEM_PROMPT = """你是一名具有20年经验的房屋建筑工程技术标�
 1. 只输出正文内容，不输出任何说明、前言、结语或Markdown标记（#、*、-、>`等）；
 2. 语言正式、专业、具体，紧扣本工程的规模、单体组成、工期、质量目标和现场条件，措施要可操作、可检查，避免空话套话；
 3. 结构层次使用“（1）……”“（2）……”，必要时用“①”“②”细分；每个分条先写观点再写做法；
-4. 全部使用中文标点（，。；：、（）），数字、单位、规范编号可用半角；
+4. 全部使用中文标点（，。；：、（）），不得出现英文半角标点；正文中不得使用任何空格（包括“①”与文字之间、数字与单位之间均不得加空格）；数字、单位、字母型号与规范编号可用半角；
 5. 暗标要求：不得出现投标人名称、人员姓名、企业名称、商标或品牌名称，可用“项目部”“施工单位”“本工程”等表述；
 6. 不得输出本节标题，直接从正文第一段开始写；
 7. 不得编造具体规范编号；不能确定编号时写规范名称即可。"""
@@ -97,15 +97,40 @@ def _cn(m):
 
 
 def to_cn_punct(s: str) -> str:
-    cjk = r"\u4e00-\u9fa5"
-    s = re.sub(rf"(?<=[{cjk}])[,;:!?]", _cn, s)
-    s = re.sub(rf"[,;:!?](?=[{cjk}])", _cn, s)
-    s = re.sub(r"\(([^()]*[" + cjk + r"][^()]*)\)", r"（\1）", s)
+    """把正文中的英文标点统一转换为中文全角标点（保留数字小数点和常用技术符号）。"""
+    if not s:
+        return s
+    s = s.translate(str.maketrans({
+        ",": "，", ";": "；", ":": "：", "!": "！", "?": "？",
+        "(": "（", ")": "）", "[": "【", "]": "】",
+    }))
+    s = s.replace("...", "……")
+
+    def _pair(text, ch, left, right):
+        out, opening = [], True
+        for c in text:
+            if c == ch:
+                out.append(left if opening else right)
+                opening = not opening
+            else:
+                out.append(c)
+        return "".join(out)
+
+    s = _pair(s, '"', "“", "”")
+    s = _pair(s, "'", "‘", "’")
+
+    def _dot(m):
+        l = s[m.start() - 1] if m.start() > 0 else ""
+        r = s[m.end()] if m.end() < len(s) else ""
+        return "." if (l.isdigit() and r.isdigit()) else "。"
+
+    s = re.sub(r"\.", _dot, s)
+    s = re.sub(r"。{2,}", "。", s)
     return s
 
 
-def clean_text(text: str, drop_title: str = "") -> str:
-    """清洗大模型输出：去 Markdown、统一中文标点、规范分段。"""
+def clean_text(text: str, drop_title: str = "", dark: bool = False) -> str:
+    """清洗大模型输出：去 Markdown、统一中文标点、规范分段；暗标同时去除全部空格。"""
     t = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     t = re.sub(r"```.*?```", "", t, flags=re.S)
     t = re.sub(r"^\s*#+\s*", "", t, flags=re.M)
@@ -115,12 +140,17 @@ def clean_text(text: str, drop_title: str = "") -> str:
         ln = ln.strip()
         ln = re.sub(r"^[-*•·]\s+", "", ln)
         ln = ln.replace("\u00a0", " ").replace("\u3000", " ")
-        ln = re.sub(r"[ \t]+", " ", ln).strip()
+        if dark:
+            ln = re.sub(r"\s+", "", ln)
+        else:
+            ln = re.sub(r"[ \t]+", " ", ln).strip()
         if drop_title and ln.replace(" ", "") in (drop_title.replace(" ", ""),):
             continue
         lines.append(ln)
     t = "\n".join(lines)
     t = to_cn_punct(t)
+    if dark:
+        t = re.sub(r"[ \t\u3000\xa0]+", "", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
 
@@ -165,7 +195,8 @@ def generate_section(project: dict, chapter: dict, unit: dict, cfg: dict = None)
     text = chat(cfg["base_url"], cfg["api_key"], cfg["model"], msgs,
                 temperature=float(cfg.get("temperature", 0.6)),
                 max_tokens=int(cfg.get("max_tokens", 8192)))
-    return clean_text(text, drop_title=f"{unit.get('num', '')}{unit.get('title', '')}"), "llm"
+    return clean_text(text, drop_title=f"{unit.get('num', '')}{unit.get('title', '')}",
+                      dark=bool(project.get("is_dark", True))), "llm"
 
 
 def estimate_chars(text: str) -> int:

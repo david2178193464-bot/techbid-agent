@@ -33,8 +33,8 @@ def mech_table(project: dict) -> dict:
             rows.append([i, r["name"], r["model"], qty, "中国", "2024", r["power"], r["capacity"], r["use"], ""])
     return {"key": "mech", "title": "拟投入本工程的主要施工设备表",
             "columns": ["序号", "设备名称", "型号规格", "数量", "国别产地", "制造年份",
-                        "额定功率（kW）", "生产能力", "用于施工部位", "备注"],
-            "rows": rows, "widths": [0.9, 2.3, 2.4, 0.9, 1.1, 1.1, 1.3, 2.3, 2.8, 0.9]}
+                        "额定功率（KW）", "生产能力", "用于施工部位", "备注"],
+            "rows": rows, "widths": [0.9, 2.2, 2.5, 0.9, 1.2, 1.2, 1.5, 2.5, 3.2, 0.9]}
 
 
 def instrument_table(project: dict) -> dict:
@@ -50,7 +50,7 @@ def instrument_table(project: dict) -> dict:
     return {"key": "instruments", "title": "拟配备本工程的试验和检测仪器设备表",
             "columns": ["序号", "仪器设备名称", "型号规格", "数量", "国别产地", "制造年份",
                         "已使用台时数", "用途", "备注"],
-            "rows": rows, "widths": [0.9, 2.8, 2.6, 0.9, 1.1, 1.1, 1.2, 3.2, 0.9]}
+            "rows": rows, "widths": [0.9, 2.7, 2.6, 0.9, 1.2, 1.2, 1.3, 5.2, 1.0]}
 
 
 def labor_table(project: dict) -> dict:
@@ -73,7 +73,7 @@ def labor_table(project: dict) -> dict:
     rows.append(["合计"] + totals + [peak_all])
     return {"key": "labor", "title": "拟投入本工程的劳动力计划表",
             "columns": ["工种"] + stages + ["高峰人数"],
-            "rows": rows, "widths": [1.8] + [1.5] * len(stages) + [1.2]}
+            "rows": rows, "widths": [1.8] + [1.75] * len(stages) + [1.2]}
 
 
 def hazard_table(project: dict) -> dict:
@@ -82,7 +82,7 @@ def hazard_table(project: dict) -> dict:
         rows.append([i, h["name"], h["part"], h["category"], h["risk"], h["control"]])
     return {"key": "hazards", "title": "本工程危大工程清单及管控措施表",
             "columns": ["序号", "危大工程名称", "所在部位", "类别", "主要风险", "管控要点"],
-            "rows": rows, "widths": [0.8, 4.0, 2.2, 1.1, 2.6, 4.2]}
+            "rows": rows, "widths": [0.8, 4.4, 2.4, 1.1, 3.1, 5.2]}
 
 
 def target_table(project: dict) -> dict:
@@ -103,7 +103,7 @@ def target_table(project: dict) -> dict:
         ]
         return {"key": "targets", "title": "项目目标分解及考核表",
                 "columns": ["目标维度", "分解指标", "主要责任岗位", "控制节点", "考核方式"],
-                "rows": rows, "widths": [1.6, 4.6, 2.4, 3.4, 3.0]}
+                "rows": rows, "widths": [1.6, 5.0, 2.5, 4.2, 3.7]}
     rows = [
         ["进度目标", f"总工期{project.get('duration', '按合同工期')}，按基础、主体、装饰、竣工节点控制",
          "项目经理、计划管理员", "基础完成、主体封顶、装饰完成、竣工验收", "月度进度对比、节点考核"],
@@ -123,7 +123,7 @@ def target_table(project: dict) -> dict:
                  "项目经理、合同管理员", "分包招标、履约评价、工资专户", "合同检查、份额统计"])
     return {"key": "targets", "title": "项目目标分解及考核表",
             "columns": ["目标维度", "分解指标", "主要责任岗位", "控制节点", "考核方式"],
-            "rows": rows, "widths": [1.6, 4.6, 2.4, 3.4, 3.0]}
+            "rows": rows, "widths": [1.6, 5.0, 2.5, 4.2, 3.7]}
 
 
 def schedule_data(project: dict) -> dict:
@@ -146,25 +146,28 @@ def schedule_data(project: dict) -> dict:
             fill.append(st <= hi and en >= lo)
         rows.append(row)
         fills.append(fill)
+    base_w = [0.9, 3.5, 1.2, 1.2, 1.2]
+    time_w = round((17.0 - sum(base_w)) / max(1, n), 3)
     return {"key": "schedule", "title": "施工进度计划横道图", "columns": cols, "rows": rows,
-            "fills": fills, "total": total, "bounds": bounds}
+            "fills": fills, "total": total, "bounds": bounds,
+            "widths": base_w + [time_w] * n}
 
 
 def tables_for_unit(title: str) -> list:
     """根据小节标题判断应插入哪些自动表格。"""
     out = []
-    t = title.replace(" ", "")
+    t = (title or "").replace(" ", "")
     if "主要施工资源配置" in t:
         out += ["mech", "instruments", "labor"]
-    if "主要施工设备表" in t or "主要机械设备配置" in t or "施工机械设备配备" in t:
+    if "主要施工设备表" in t or "主要机械设备配置" in t:
         out.append("mech")
     if "试验和检测仪器设备表" in t:
         out.append("instruments")
-    if "主要劳动力投入计划" in t or "劳动力计划表" in t or "劳动力配置" in t:
+    if "主要劳动力投入计划" in t or "劳动力计划表" in t:
         out.append("labor")
-    if "危大工程" in t or "安全技术措施" in t:
+    if "危大工程" in t:
         out.append("hazards")
-    if "进度计划网络图" in t or "工程进度计划与措施" in t or "进度图" in t or "进度计划图谱" in t or "进度网络图" in t:
+    if "进度计划网络图" in t or "工程进度计划与措施" in t or "进度图" in t or "进度计划图谱" in t or "进度网络图" in t or "横道图" in t:
         out.append("schedule")
     if "项目目标分解" in t:
         out.append("targets")
