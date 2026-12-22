@@ -69,8 +69,14 @@ def normalize_workspace_id(workspace: str) -> str:
 
 
 def section_path(workspace: str, pid: str) -> str:
-    """多人隔离的云端断点路径：工作区编号 + 项目 id，每人每项目独立文件。"""
+    """多人隔离的云端断点路径：工作区编号 + 项目 id，每人每项目独立文件。
+
+    特殊工作区编号 ``legacy`` 指向 v1.12 及以前的旧版共享路径，仅供升级后
+    手动恢复旧断点（不自动启用，避免多人互相读到旧共享文件）。
+    """
     ws = normalize_workspace_id(workspace) or "default"
+    if ws == "legacy":
+        return legacy_section_path(pid)
     safe_pid = re.sub(r"[^a-zA-Z0-9_-]", "", str(pid or "project")) or "project"
     return f"progress/sections_{ws}__{safe_pid}.json"
 
@@ -356,12 +362,18 @@ def cleanup_all_sections(cfg: dict, prefix: str = "progress", timeout: int = 20,
     """
     deleted = []
     name_prefix = "sections_"
+    legacy_only = False
     if workspace:
         ws = normalize_workspace_id(workspace)
         if not ws:
             return []
-        name_prefix = f"sections_{ws}__"
+        if ws == "legacy":
+            legacy_only = True
+        else:
+            name_prefix = f"sections_{ws}__"
     for it in _list_section_files(cfg, prefix, timeout=timeout, name_prefix=name_prefix):
+        if legacy_only and "__" in str(it.get("name") or ""):
+            continue
         sha = it.get("sha")
         if not sha:
             continue

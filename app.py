@@ -534,7 +534,8 @@ with st.sidebar:
         st.caption(f"当前工作区编号：{WORKSPACE_ID}（已自动写入网址 ?ws={WORKSPACE_ID}）")
         st.caption("多人同时打开同一个项目也不会互相覆盖：每个浏览器首次打开自动分配独立工作区编号，"
                    "本地缓存与云端断点都按“工作区 + 项目”分别保存。关闭网页后请用带 ?ws=... 的地址重新打开即可自动恢复；"
-                   "换设备或地址参数丢失时，把原工作区编号粘贴到下方切换恢复。")
+                   "换设备或地址参数丢失时，把原工作区编号粘贴到下方切换恢复。如需恢复升级前 v1.12 旧版共享云端断点，"
+                   "可在下方输入 legacy 切换，恢复后建议切回自己的个人工作区。")
         _ws_in = st.text_input("切换到已有工作区编号", key=f"ws_switch_input_{WORKSPACE_ID}",
                                placeholder="例如 w1a2b3c4d")
         if st.button("切换工作区并恢复云端断点", key="ws_switch_btn"):
