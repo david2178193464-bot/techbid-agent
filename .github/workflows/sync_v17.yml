@@ -1,0 +1,26 @@
+name: sync-v17
+on:
+  push:
+    paths:
+      - '.sync_v17_trigger'
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download updated files
+        run: |
+          curl -fsSL "https://aka.doubaocdn.com/s/XMRJEuqOgW" -o app.py
+          curl -fsSL "https://aka.doubaocdn.com/s/TJcfVs4eiV" -o core/writer.py
+          curl -fsSL "https://aka.doubaocdn.com/s/8UreQVs8zk" -o core/llm.py
+          curl -fsSL "https://aka.doubaocdn.com/s/oV5bWZO3Jz" -o README.md
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app.py core/writer.py core/llm.py README.md
+          git rm -f .github/workflows/sync_v17.yml .sync_v17_trigger
+          git commit -m "v1.7 保质提速优化：单Key模型分层、2~4路并发、智能分批、失败后置补跑"
+          git push
