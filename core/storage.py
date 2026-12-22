@@ -88,6 +88,42 @@ def _sections_file(pid: str) -> str:
     return f"sections_{pid}.json"
 
 
+def _final_file(pid: str) -> str:
+    return f"final_sections_{pid}.json"
+
+
+def load_final_sections(pid: str) -> dict:
+    """读取“最近一次完整正文快照”（导出清理断点后仍保留，刷新页面也可恢复）。"""
+    data = load_json(_final_file(pid), None)
+    if not isinstance(data, dict):
+        return {"sections": {}, "updated": 0}
+    if "sections" not in data:
+        data = {"sections": data, "updated": 0}
+    return data
+
+
+def save_final_sections(pid: str, sections: dict) -> bool:
+    """保存最近一次正文快照（每项目单文件覆盖，不随用户数量累积，不进入 GitHub 仓库）。"""
+    with _LOCK:
+        clean = {k: v for k, v in (sections or {}).items()
+                 if isinstance(v, dict) and str(v.get("text") or "").strip()}
+        if not clean:
+            return False
+        data = {"sections": clean, "updated": int(time.time())}
+        return save_json(_final_file(pid), data)
+
+
+def clear_final_sections(pid: str) -> bool:
+    with _LOCK:
+        path = _path(_final_file(pid))
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            return True
+        except OSError:
+            return False
+
+
 def load_sections(pid: str) -> dict:
     """返回 {"sections": {uid: {"text","source"}}, "updated": ts}"""
     data = load_json(_sections_file(pid), None)
@@ -139,18 +175,70 @@ def list_section_projects() -> list:
 
 
 def clear_all_sections() -> int:
-    """删除本地所有项目的分节断点缓存，返回删除的文件数。"""
+    """删除本地所有项目的分节断点缓存与成品快照，返回删除的文件数。"""
     n = 0
     with _LOCK:
-        for pid in list_section_projects():
-            path = _path(_sections_file(pid))
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-                    n += 1
-            except OSError:
-                pass
+        try:
+            names = os.listdir(_dir())
+        except Exception:
+            names = []
+        for name in names:
+            if (name.startswith("sections_") or name.startswith("final_sections_")) and name.endswith(".json"):
+                path = _path(name)
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                        n += 1
+                except OSError:
+                    pass
     return n
+
+
+def normalize_backup_sections(obj) -> tuple:
+    """兼容多种 JSON 备份结构，返回 (规范化 sections 字典, 诊断说明)。
+
+    支持：{"sections": {uid: {"text": ...}}}、{uid: {"text": ...}}、{uid: "正文"}、
+    {"sections": [{"id"/"uid": ..., "text"/"content": ...}, ...]}、{"data": ...} 包装。
+    """
+    raw = obj
+    if isinstance(raw, dict):
+        if "sections" in raw:
+            raw = raw.get("sections")
+        elif isinstance(raw.get("data"), dict) and "sections" in raw["data"]:
+            raw = raw["data"].get("sections")
+        elif isinstance(raw.get("data"), dict):
+            raw = raw.get("data")
+    out = {}
+    if isinstance(raw, dict):
+        for uid, item in raw.items():
+            if uid in ("project", "plan", "updated", "meta"):
+                continue
+            if isinstance(item, str):
+                if item.strip():
+                    out[str(uid)] = {"text": item.strip(), "source": "restore"}
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content") or item.get("正文") or ""
+                if isinstance(text, str) and text.strip():
+                    out[str(uid)] = {"text": text, "source": item.get("source", "restore")}
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            uid = item.get("id") or item.get("uid") or item.get("unit_id") or item.get("key")
+            text = item.get("text") or item.get("content") or item.get("正文") or ""
+            if uid and isinstance(text, str) and text.strip():
+                out[str(uid)] = {"text": text, "source": item.get("source", "restore")}
+    if isinstance(obj, dict):
+        top_keys = list(obj.keys())
+        sec_obj = obj.get("sections")
+        if "sections" in obj:
+            sec_desc = f"{type(sec_obj).__name__}（{len(sec_obj) if hasattr(sec_obj, '__len__') else 0} 项）"
+        else:
+            sec_desc = "无 sections 字段"
+    else:
+        top_keys, sec_desc = [type(obj).__name__], "非字典顶层"
+    diag = f"顶层字段：{top_keys}；sections：{sec_desc}；解析出正文 {len(out)} 节"
+    return out, diag
 
 
 def merge_sections(session_sections: dict, disk_sections: dict) -> bool:
