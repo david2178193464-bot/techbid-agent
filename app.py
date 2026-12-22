@@ -24,6 +24,7 @@ import core.gh_backup as gh_backup
 import core.kb as kb
 import core.llm as llm
 import core.parser as parser
+import core.reviewer as reviewer
 import core.storage as storage
 import core.tables as tables
 import core.writer as writer
@@ -192,6 +193,36 @@ def render_check_results(res: list):
             with st.expander(f"{STATUS_ICON[r['status']]} · {r['item']} — 问题示例"):
                 for x in r["samples"]:
                     st.write("- " + x)
+
+
+def render_audit_report(audit: dict, title: str = "审标与自动修正结果"):
+    """显示审标前后对照、自动修正清单与仍需人工处理项。"""
+    if not audit:
+        return
+    st.markdown(f"##### {title}")
+    b, a = audit["before_summary"], audit["after_summary"]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("修正前不通过", b["fail"], f"警告 {b['warn']} 项")
+    c2.metric("已自动修正", audit.get("fixed_count", 0), "项规则问题")
+    c3.metric("修正后不通过", a["fail"], f"警告 {a['warn']} 项")
+    c4.metric("修正后通过", a["pass"], "项检查")
+    if audit.get("fixed"):
+        st.success(f"已按{'暗标' if audit.get('is_dark') else '明标'}规则自动修正 {len(audit['fixed'])} 项："
+                   + "、".join(x["item"] for x in audit["fixed"]))
+        with st.expander("查看自动修正明细（修正前问题 → 修正后结果）"):
+            df_fix = pd.DataFrame([{
+                "检查项": x["item"],
+                "修正前问题": x["detail"],
+                "修正后结果": x.get("after_detail", ""),
+            } for x in audit["fixed"]])
+            st.dataframe(df_fix, hide_index=True, width="stretch")
+    else:
+        st.info("本次审标未发现可自动修正的版式/标点类问题。")
+    if audit.get("remaining"):
+        st.warning("以下问题不能通过版式自动修正，需人工处理或补充正文："
+                   + "；".join(f"{x['item']}（{x['detail'][:60]}）" for x in audit["remaining"]))
+    st.markdown("###### 修正后复检结果")
+    render_check_results(audit["after"])
 
 
 def render_custom_setup():
@@ -415,7 +446,7 @@ if project.get("tech_weight"):
 st.caption(" ｜ ".join(tags))
 
 tabs = st.tabs(["① 招标解析", "② 工程量清单", "③ 图纸分析", "④ 目录与页数", "⑤ 正文生成",
-                "⑥ 资源与进度", "⑦ " + ("暗标体检与导出" if DARK else "格式体检与导出"), "⑧ 平台说明"])
+                "⑥ 资源与进度", "⑦ 审标与导出", "⑧ 平台说明"])
 t_tender, t_boq, t_dwg, t_plan, t_gen, t_res, t_check, t_about = tabs
 
 # --------------------------------------------------------------------------- #
@@ -1256,30 +1287,31 @@ with t_res:
 # --------------------------------------------------------------------------- #
 with t_check:
     if DARK:
-        st.markdown("#### 一、导出暗标合规 Word")
+        st.markdown("#### 一、导出暗标合规 Word（生成后自动审标并修正）")
         export_tip = ("导出格式严格按暗标要求：A4、上2.5cm其余2cm、宋体四号、固定行距30磅、左对齐、"
                       "首行缩进2字符、段前段后0、无页眉页脚页码、无目录；全文无空格、全部中文标点、"
-                      "关闭孤行控制、允许西文在单词中间换行；表格按招标文件附表格式排版且行不跨页断开。")
+                      "关闭孤行控制、允许西文在单词中间换行；表格按招标文件附表格式排版且行不跨页断开。"
+                      "生成 Word 后自动按暗标规则审标，发现版式、标点、空格、身份信息等问题自动修正并复检。")
         btn_label = "📄 生成暗标合规 Word"
         dl_label = "⬇️ 下载 技术标（暗标）Word"
-        dl_name = f"{project['short']}_技术标_暗标.docx"
+        dl_name = f"{project['short']}_技术标_暗标_审标修正.docx"
         check_title = "##### 导出文件暗标自检结果"
-        part2_title = "#### 二、已有技术标暗标体检（上传 .docx）"
-        submit_label = "🔍 开始暗标体检"
-        note = ("说明：体检依据招标文件暗标编制要求实现，覆盖版式、字体、行距、缩进、页眉页脚、目录、全文无空格、"
+        part2_title = "#### 二、上传已有技术标审标并自动修正（.docx）"
+        submit_label = "🔍 上传审标并自动修正"
+        note = ("说明：审标依据招标文件暗标编制要求实现，覆盖版式、字体、行距、缩进、页眉页脚、目录、全文无空格、"
                 "中文标点、孤行控制、西文换行、身份信息和页数估算；不同招标文件的要求可能存在细微差异，请以具体招标文件为准。")
     else:
-        st.markdown("#### 一、导出明标规范 Word（含封面、目录、页码）")
+        st.markdown("#### 一、导出明标规范 Word（生成后自动审标并修正）")
         export_tip = ("导出格式按平台明标模板：A4、上2.54/下2.54/左3.0/右2.5cm、一级标题黑体三号、二级标题黑体四号、"
                       "正文宋体小四、1.5倍行距、首行缩进2字符；含封面、目录域、页眉及“第X页 共Y页”页码；"
-                      "自动插入施工设备、检测仪器、劳动力、进度横道图、危大工程等表格。")
+                      "自动插入施工设备、检测仪器、劳动力、进度横道图、危大工程等表格。生成 Word 后自动按明标规则审标并修正。")
         btn_label = "📄 生成明标规范 Word"
         dl_label = "⬇️ 下载 技术标（明标）Word"
-        dl_name = f"{project['short']}_技术标_明标.docx"
+        dl_name = f"{project['short']}_技术标_明标_审标修正.docx"
         check_title = "##### 导出文件格式自检结果"
-        part2_title = "#### 二、已有技术标格式体检（上传 .docx）"
-        submit_label = "🔍 开始格式体检"
-        note = ("说明：明标体检核对平台通用技术标模板（页面、黑体标题、宋体小四正文、1.5倍行距、缩进、目录、"
+        part2_title = "#### 二、上传已有技术标审标并自动修正（.docx）"
+        submit_label = "🔍 上传审标并自动修正"
+        note = ("说明：明标审标核对平台通用技术标模板（页面、黑体标题、宋体小四正文、1.5倍行距、缩进、目录、"
                 "页眉页码、封面），不检查暗标禁用词；页数为估算值，请以 Word 实际页码为准。")
 
     filled = sum(1 for ch in plan["chapters"] for u in ch["units"] if (sections.get(u["id"]) or {}).get("text"))
@@ -1292,25 +1324,70 @@ with t_check:
         "导出成功后自动清理分节缓存（本地 + 云端；分节缓存仅用于中断续跑，清理后不占用仓库）",
         value=True, key=f"clean_after_export_{pid_key}")
 
+    snap_key = f"export_sections_{pid_key}"
+    audit_key = f"audit_{pid_key}"
+
+    def _count_filled(sec_dict: dict) -> int:
+        return sum(1 for ch in plan["chapters"] for u in ch["units"]
+                   if isinstance(sec_dict.get(u["id"]), dict) and (sec_dict.get(u["id"]) or {}).get("text"))
+
     c_ex1, c_ex2 = st.columns([1, 1.2])
     if c_ex1.button(btn_label, type="primary", width="stretch"):
         try:
-            data = docx_export.build_docx(project, plan, sections, include_tables=True)
-            if not data:
-                raise RuntimeError("生成的 Word 文件为空")
-            st.session_state[f"docx_{pid_key}"] = data
-            st.session_state[f"docx_check_{pid_key}"] = checker.check_docx(
-                data, page_limit=plan["page_limit"], is_dark=DARK)
-            if clean_after_export:
-                _clean_res = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None, drop_session=False)
-                st.session_state[queue_key] = []
-                st.session_state[target_key] = []
-                _note = f"✅ 已生成技术标 Word，并自动清理本地 {filled} 个分节断点缓存"
-                if gh_enabled:
-                    _note += ("、已删除云端断点文件" if not _clean_res.get("note") else
-                              "、云端断点清理未完成（" + str(_clean_res.get("note"))[:120] + "）")
-                _note += "。当前页面仍保留正文与 Word 可下载，刷新页面后不保留；请及时下载 Word。"
-                st.session_state[f"export_clean_note_{pid_key}"] = _note
+            # 生成前先把磁盘最新断点合并进会话，避免刚生成完成但计数未同步
+            try:
+                storage.merge_sections(sections, storage.load_sections(pid_key).get("sections", {}))
+            except Exception:
+                pass
+            filled_now = _count_filled(sections)
+            # 导出清理后会话若丢失正文，优先用上次导出快照恢复，避免再次导出变空白占位
+            if filled_now == 0 and st.session_state.get(snap_key):
+                snap = copy.deepcopy(st.session_state.get(snap_key) or {})
+                if _count_filled(snap) > 0:
+                    sections = snap
+                    st.session_state["sections"][pid_key] = sections
+                    filled_now = _count_filled(sections)
+                    st.info(f"已从上次导出快照恢复 {filled_now} 个小节正文，继续生成 Word。")
+            if filled_now == 0 and total_u > 0:
+                st.error("当前会话没有可用的正文（已取消生成 Word，避免导出只有“本节内容待补充”的空标书）。"
+                         "请先到「⑤ 正文生成」生成正文，或在「⑤ 已保存正文管理」上传 JSON 备份恢复后再导出；"
+                         "若之前已成功生成 Word，可直接下载右侧保留的文件。")
+            else:
+                data = docx_export.build_docx(project, plan, sections, include_tables=True)
+                if not data:
+                    raise RuntimeError("生成的 Word 文件为空")
+                audit_report = None
+                fixed_data = data
+                try:
+                    fixed_data, audit_report = reviewer.audit_and_fix(
+                        data, project, is_dark=DARK, page_limit=plan["page_limit"])
+                except Exception as ae:  # noqa
+                    st.warning("自动审标修正未完成，已保留原始合规导出文件：" + str(ae)[:160])
+                st.session_state[f"docx_{pid_key}"] = fixed_data
+                st.session_state[f"docx_check_{pid_key}"] = (
+                    audit_report["after"] if audit_report else
+                    checker.check_docx(fixed_data, page_limit=plan["page_limit"], is_dark=DARK))
+                if audit_report:
+                    st.session_state[audit_key] = audit_report
+                else:
+                    st.session_state.pop(audit_key, None)
+                st.session_state[snap_key] = copy.deepcopy(
+                    {k: v for k, v in sections.items() if isinstance(v, dict) and v.get("text")})
+                st.session_state["sections"][pid_key] = sections
+                _fixed_n = audit_report["fixed_count"] if audit_report else 0
+                if clean_after_export:
+                    _clean_res = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None, drop_session=False)
+                    st.session_state[queue_key] = []
+                    st.session_state[target_key] = []
+                    _note = f"✅ 已生成技术标 Word，自动审标修正 {_fixed_n} 项，并清理本地 {filled_now} 个分节断点缓存"
+                    if gh_enabled:
+                        _note += ("、已删除云端断点文件" if not _clean_res.get("note") else
+                                  "、云端断点清理未完成（" + str(_clean_res.get("note"))[:120] + "）")
+                    _note += "。当前会话已保留正文快照，可重复生成和下载 Word；刷新页面后请以已下载 Word 或 JSON 备份为准。"
+                    st.session_state[f"export_clean_note_{pid_key}"] = _note
+                else:
+                    st.session_state[f"export_clean_note_{pid_key}"] = (
+                        f"✅ 已生成技术标 Word 并完成审标自动修正 {_fixed_n} 项；本次未清理分节缓存。")
                 st.rerun()
         except Exception as e:  # noqa
             st.error(f"导出失败：{e}")
@@ -1321,17 +1398,22 @@ with t_check:
                               mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                               width="stretch")
 
-    if docx_bytes and st.session_state.get(f"docx_check_{pid_key}"):
+    if docx_bytes and st.session_state.get(audit_key):
+        render_audit_report(st.session_state[audit_key], "导出 Word 审标与自动修正结果")
+    elif docx_bytes and st.session_state.get(f"docx_check_{pid_key}"):
         st.markdown(check_title)
         render_check_results(st.session_state[f"docx_check_{pid_key}"])
 
     st.divider()
     st.markdown(part2_title)
+    st.caption("上传已有 .docx 后，先按当前标的类型规则体检，再自动修正版式、字体字号、行距、缩进、对齐、段距、"
+               "孤行控制、西文换行、空格、中文标点、页眉页脚、目录与暗标身份信息，并给出修正后复检结果。"
+               "“本节内容待补充”和页数超限需人工补充或重新生成正文。")
     with st.form("ext_check_form"):
-        up_doc = st.file_uploader("上传已有技术标 Word（.docx）", type=["docx"], key="ext_doc")
+        up_doc = st.file_uploader("上传已有技术标 Word（.docx，支持审标并自动修正）", type=["docx"], key="ext_doc")
         if DARK:
             c1, c2, c3 = st.columns([1.3, 1, 1])
-            comp = c1.text_input("投标人名称（可选，用于排查身份信息）", key="ext_comp")
+            comp = c1.text_input("投标人名称（可选，用于排查并脱敏身份信息）", key="ext_comp")
             person = c2.text_input("人员姓名（逗号分隔，可选）", key="ext_person")
             plim = c3.number_input("页数上限", min_value=20, max_value=500, value=int(project["page_limit"]), step=5, key="ext_lim")
         else:
@@ -1340,23 +1422,35 @@ with t_check:
             person = c2.text_input("人员姓名（逗号分隔，可选）", key="ext_person")
             plim = int(project["page_limit"])
         submitted = st.form_submit_button(submit_label)
-    ext_res_key = f"ext_check_res_{pid_key}"
+
+    ext_audit_key = f"ext_audit_{pid_key}"
+    ext_fixed_key = f"ext_fixed_{pid_key}"
+    ext_name_key = f"ext_fixed_name_{pid_key}"
     if submitted:
         if up_doc is None:
             st.warning("请先上传 .docx 文件。")
         else:
             try:
-                res = checker.check_docx(up_doc.getvalue(),
-                                         company_names=[comp] if comp.strip() else [],
-                                         person_names=[p.strip() for p in re.split(r"[,，、;；]", person) if p.strip()],
-                                         page_limit=plim, is_dark=DARK)
-                st.session_state[ext_res_key] = res
+                fixed_bytes, audit_report = reviewer.audit_and_fix(
+                    up_doc.getvalue(), project, is_dark=DARK,
+                    company_names=[comp] if comp.strip() else [],
+                    person_names=[p.strip() for p in re.split(r"[,，、;；]", person) if p.strip()],
+                    page_limit=plim)
+                st.session_state[ext_audit_key] = audit_report
+                st.session_state[ext_fixed_key] = fixed_bytes
+                st.session_state[ext_name_key] = up_doc.name
             except Exception as e:  # noqa
-                st.error(f"体检失败：{e}")
+                st.error(f"审标失败：{e}")
 
-    if st.session_state.get(ext_res_key):
-        st.markdown("##### 体检结果")
-        render_check_results(st.session_state[ext_res_key])
+    if st.session_state.get(ext_audit_key):
+        render_audit_report(st.session_state[ext_audit_key], "上传标书审标与自动修正结果")
+        _fixed_bytes = st.session_state.get(ext_fixed_key) or b""
+        if _fixed_bytes:
+            _orig_name = str(st.session_state.get(ext_name_key) or "技术标.docx")
+            _out_name = re.sub(r"\.docx$", "", _orig_name, flags=re.I) + "_审标修正.docx"
+            st.download_button("⬇️ 下载自动修正后的技术标 Word", _fixed_bytes, file_name=_out_name,
+                               mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                               width="stretch")
         st.caption(note)
 
 # --------------------------------------------------------------------------- #
@@ -1374,8 +1468,8 @@ with t_about:
         ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑥ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
         ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：必须配置大模型接口后逐小节生成正文（自动注入图纸要点）；支持单 Key 模型分层提速（核心方案/技术类用主模型、通用管理类用 doubao-seed-2-0-mini-260428 轻量模型，失败自动降级，实时统计 token 与估算费用）；按篇幅智能分批（短节5节/常规4节/长节3节）+ 2~4 路并发，失败小节自动后置补跑一轮；逐节落盘自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、备份恢复与可选 GitHub 私有仓库临时云备份"),
         ("5. 大篇幅标书扩展三、四级目录分块生成", "⑤ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
-        ("6. 暗标格式与内容一致性质检", "⑦ 体检：暗标 16 项暗标合规检查（含全文无空格、中文标点、孤行控制关闭、允许西文在单词中间换行）；明标核对通用模板格式、封面、目录、页眉页码与完整性"),
-        ("7. 导出合规技术标", "⑦ 导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word；导出成功后自动清理本地与云端分节缓存（默认开启，可关闭）"),
+        ("6. 暗标格式与内容一致性质检", "⑦ 审标：暗标 16 项 / 明标 12 项规则体检，支持上传已有 .docx 审标并自动修正（版式、字体、行距、缩进、对齐、段距、孤行控制、西文换行、空格、中文标点、页眉页脚、目录、暗标身份信息脱敏），输出修正前后对照与复检结果；内容缺失、页数超限保留人工处理提示"),
+        ("7. 导出合规技术标", "⑦ 审标与导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word；生成 Word 后自动审标并修正；导出成功后自动清理本地与云端分节缓存（默认开启，可关闭），当前会话保留正文快照可重复导出"),
     ], columns=["原成果流程", "平台对应模块"])
     st.dataframe(flow, hide_index=True, width="stretch")
 
@@ -1413,4 +1507,4 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.7 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增：单 Key 模型分层提速（核心章节主模型/通用章节 doubao-seed-2-0-mini-260428 轻量模型、失败自动降级、调用统计与估算费用）；按篇幅智能分批 + 2~4 路并发、失败小节自动后置补跑；暗标全文无空格、中文标点、孤行控制与西文换行、横道图细线、招标文件附表格式与 16 项体检 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.8 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增：审标与自动修正（导出 Word 后自动按暗标/明标规则审标并修正；支持上传已有 .docx 审标修正；修复导出后正文丢失导致重复导出占位内容问题）；保留 v1.7 模型分层提速、智能分批并发与失败补跑、16 项暗标体检 · 仅用于内部技术标编制辅助")
