@@ -4,12 +4,44 @@ import time
 import requests
 
 PROVIDERS = {
-    "火山方舟（豆包）": {"base_url": "https://ark.cn-beijing.volces.com/api/v3", "model": "doubao-seed-2-1-lite-260915"},
-    "DeepSeek": {"base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
-    "通义千问（DashScope）": {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus"},
-    "智谱 GLM": {"base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-plus"},
-    "自定义（OpenAI 兼容）": {"base_url": "", "model": ""},
+    "火山方舟（豆包）": {
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "model": "doubao-seed-2-1-lite-260915",
+        "fast_model": "doubao-seed-2-0-mini-260428",
+    },
+    "DeepSeek": {"base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "fast_model": ""},
+    "通义千问（DashScope）": {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus", "fast_model": ""},
+    "智谱 GLM": {"base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-plus", "fast_model": ""},
+    "自定义（OpenAI 兼容）": {"base_url": "", "model": "", "fast_model": ""},
 }
+
+# 火山方舟公开在线推理单价（元 / 百万 token，输入非音频 / 输出，按输入长度 <=32K 档估算）
+PRICE_TABLE = [
+    ("doubao-seed-2-1-pro", 6.00, 30.00),
+    ("doubao-seed-2-1-turbo", 3.00, 15.00),
+    ("doubao-seed-2-1-lite", 0.80, 2.70),
+    ("doubao-seed-2-0-mini", 0.10, 1.00),
+    ("doubao-seed-2-0-lite", 0.30, 1.80),
+    ("doubao-seed-2-0-pro", 1.60, 8.00),
+]
+
+
+def get_price(model: str):
+    """按模型名称子串匹配估算单价，返回 (输入单价, 输出单价) 元/百万 token；未知返回 None。"""
+    m = (model or "").lower()
+    for key, pin, pout in PRICE_TABLE:
+        if key in m:
+            return pin, pout
+    return None
+
+
+def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int):
+    """估算单次/累计调用费用（元）；未知模型返回 None。"""
+    price = get_price(model)
+    if not price:
+        return None
+    pin, pout = price
+    return (int(prompt_tokens or 0) * pin + int(completion_tokens or 0) * pout) / 1_000_000.0
 
 # 可重试的 HTTP 状态码：限流 / 服务端临时故障 / 网关超时
 _RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 524}
@@ -27,8 +59,10 @@ def _parse_err(r) -> str:
 
 
 def chat(base_url: str, api_key: str, model: str, messages: list, temperature: float = 0.5,
-         max_tokens: int = 8192, timeout: int = 120) -> str:
-    """调用 /chat/completions，返回文本内容；带 429/5xx/网络错误自动退避重试；失败抛出 RuntimeError。"""
+         max_tokens: int = 8192, timeout: int = 120, usage_out: dict = None) -> str:
+    """调用 /chat/completions，返回文本内容；带 429/5xx/网络错误自动退避重试；失败抛出 RuntimeError。
+    usage_out 传入 dict 时，会把接口返回的 token 用量写回其中（用于费用统计）。
+    """
     if not base_url or not api_key or not model:
         raise RuntimeError("请先填写 API Base URL、API Key 和模型名称")
     url = base_url.rstrip("/") + "/chat/completions"
@@ -53,6 +87,13 @@ def chat(base_url: str, api_key: str, model: str, messages: list, temperature: f
                 content = msg.get("content") or ""
                 if not content.strip():
                     content = (msg.get("reasoning_content") or "").strip()
+                if usage_out is not None:
+                    u = data.get("usage") or {}
+                    usage_out.update({
+                        "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                        "completion_tokens": int(u.get("completion_tokens") or 0),
+                        "total_tokens": int(u.get("total_tokens") or 0),
+                    })
                 if not content.strip():
                     raise KeyError("empty content")
                 return content

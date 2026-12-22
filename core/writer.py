@@ -182,21 +182,112 @@ def offline_text(project: dict, chapter: dict, unit: dict) -> str:
     return "\n".join(paras)
 
 
+# --------------------------------------------------------------------------- #
+# 模型分层：核心方案类用主模型，通用管理类用轻量模型（同一 API Key）
+# --------------------------------------------------------------------------- #
+CORE_TITLE_KEYWORDS = (
+    "施工方案", "施工方法", "施工工艺", "施工技术", "专项施工", "专项方案", "危大工程",
+    "重难点", "关键技术", "施工部署", "施工顺序", "施工流程", "主要分部分项", "技术要点",
+    "工艺要点", "计算", "验算", "季节性施工", "防污染", "环境保护措施", "质量保证措施",
+    "质量控制措施", "质量通病", "安全技术措施", "进度保证措施", "施工进度计划",
+    "施工总平面布置", "施工现场平面布置", "施工测量", "土方开挖", "基坑支护", "降水",
+    "桩基", "基础工程", "主体结构", "混凝土工程", "钢筋工程", "模板工程", "脚手架",
+    "砌体", "防水工程", "装饰装修", "屋面", "给排水", "电气", "暖通", "通风", "电梯",
+    "节能工程", "试验检测方案", "检测方案", "技术措施", "保证措施", "应急预案",
+)
+GENERAL_TITLE_KEYWORDS = (
+    "编制依据", "编制原则", "编制说明", "组织机构", "岗位职责", "管理制度", "管理体系",
+    "保证体系", "管理目标", "质量目标", "目标控制", "管理方针", "教育培训", "技术培训",
+    "成品保护", "回访", "保修", "资料管理", "信息管理", "协调管理", "沟通协调", "应急管理",
+    "应急响应", "应急保障", "后勤保障", "成本控制", "成本管理", "绿色施工", "文明施工",
+    "环境保护管理", "节能", "节水", "节材", "试验检测管理", "机械设备管理", "劳动力管理",
+    "档案管理", "竣工资料", "项目管理制度", "考核", "风险分级", "双重预防", "治安保卫",
+    "施工场地", "管理计划", "管理要求", "管理方案", "配备原则", "设备表", "劳动力投入计划",
+    "考核表", "协调",
+)
+
+
+def classify_tier(project: dict, chapter: dict, unit: dict) -> str:
+    """判断小节模型档位：core=主模型（质量优先），fast=轻量模型（通用管理类）。
+
+    先判断核心方案/技术/措施类关键词，命中即用主模型；未命中核心词、但命中通用管理类
+    关键词时才走轻量模型，确保高分值技术方案不降档。
+    """
+    title = str((unit or {}).get("title", ""))
+    if any(k in title for k in CORE_TITLE_KEYWORDS):
+        return "core"
+    if any(k in title for k in GENERAL_TITLE_KEYWORDS):
+        return "fast"
+    return "core"
+
+
+def choose_model(cfg: dict, tier: str) -> tuple:
+    """返回 (实际模型名, 实际档位)。未启用分层/未填轻量模型时统一回主模型。"""
+    cfg = cfg or {}
+    main = (cfg.get("model") or "").strip()
+    fast = (cfg.get("fast_model") or "").strip()
+    enabled = bool(cfg.get("tier_enabled", False))
+    if enabled and fast and fast != main and tier == "fast":
+        return fast, "fast"
+    return main, "core"
+
+
+def _chat_with_usage(model: str, msgs: list, cfg: dict, usage: dict, max_tokens: int = None) -> str:
+    """调用 chat 并兼容不支持 usage_out 的旧 mock/封装。"""
+    kwargs = dict(temperature=float(cfg.get("temperature", 0.6)),
+                  max_tokens=int(max_tokens or cfg.get("max_tokens", 8192)))
+    try:
+        return chat(cfg["base_url"], cfg["api_key"], model, msgs, usage_out=usage, **kwargs)
+    except TypeError as e:
+        if "usage_out" in str(e):
+            return chat(cfg["base_url"], cfg["api_key"], model, msgs, **kwargs)
+        raise
+
+
 def generate_section(project: dict, chapter: dict, unit: dict, cfg: dict = None) -> tuple:
     """生成单个小节正文。返回 (text, source)，source ∈ {"llm"}。
 
-    未配置接口（接口地址 / 模型名称 / 接口密钥任一缺失）时直接抛出异常，
-    不再回退到离线要点草稿。
+    未配置接口（接口地址 / 模型名称 / 接口密钥任一缺失）时直接抛出异常，不再回退离线草稿。
+    支持单 Key 模型分层：通用章节走轻量模型；轻量模型调用失败时自动降级主模型。
+    调用摘要写入 cfg["_meta"]（若调用方传入 dict），供界面统计模型/费用。
     """
     cfg = cfg or {}
     if not (cfg.get("api_key") and cfg.get("base_url") and cfg.get("model")):
         raise RuntimeError("未配置大模型接口（接口地址、模型名称、接口密钥），不能生成小节正文")
+    meta = cfg.get("_meta") if isinstance(cfg.get("_meta"), dict) else None
+    main_model = (cfg.get("model") or "").strip()
+    tier = classify_tier(project, chapter, unit)
+    req_model, used_tier = choose_model(cfg, tier)
     msgs = build_messages(project, chapter, unit)
-    text = chat(cfg["base_url"], cfg["api_key"], cfg["model"], msgs,
-                temperature=float(cfg.get("temperature", 0.6)),
-                max_tokens=int(cfg.get("max_tokens", 8192)))
-    return clean_text(text, drop_title=f"{unit.get('num', '')}{unit.get('title', '')}",
-                      dark=bool(project.get("is_dark", True))), "llm"
+
+    def _finish(text: str, model_used: str, actual_tier: str, fallback: bool, reason: str, usage: dict):
+        if meta is not None:
+            meta.update({
+                "model_used": model_used,
+                "main_model": main_model,
+                "requested_model": req_model,
+                "tier": actual_tier,
+                "fallback": fallback,
+                "fallback_reason": reason,
+                "usage": dict(usage or {}),
+            })
+        return clean_text(text, drop_title=f"{unit.get('num', '')}{unit.get('title', '')}",
+                          dark=bool(project.get("is_dark", True))), "llm"
+
+    usage = {}
+    # 按本节目标篇幅约束输出上限，避免模型无谓拉长、缩短单节响应时间并降低费用
+    target_chars = max(600, min(int(unit.get("chars") or 1500), 4500))
+    out_tokens = max(1200, min(8192, int(target_chars * 1.8) + 500))
+    try:
+        text = _chat_with_usage(req_model, msgs, cfg, usage, max_tokens=out_tokens)
+        return _finish(text, req_model, used_tier, False, "", usage)
+    except Exception as e:
+        # 仅当本来是轻量模型时降级；主模型失败直接向上抛出，由外层决定重试
+        if req_model != main_model:
+            usage_main = {}
+            text = _chat_with_usage(main_model, msgs, cfg, usage_main, max_tokens=out_tokens)
+            return _finish(text, main_model, "core", True, str(e)[:200], usage_main)
+        raise
 
 
 def estimate_chars(text: str) -> int:

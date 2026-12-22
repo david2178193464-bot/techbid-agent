@@ -171,6 +171,9 @@ def get_api_cfg():
         "provider": prov,
         "base_url": st.session_state.get(f"base_{prov}", d["base_url"]),
         "model": st.session_state.get(f"model_{prov}", d["model"]),
+        "fast_model": st.session_state.get(f"fast_model_{prov}", d.get("fast_model", "")),
+        "tier_enabled": bool(st.session_state.get("tier_enabled", True)),
+        "workers": int(st.session_state.get("gen_workers", 3)),
         "api_key": st.session_state.get("api_key", ""),
         "temperature": float(st.session_state.get("temperature", 0.6)),
     }
@@ -288,11 +291,23 @@ with st.sidebar:
         prov = st.selectbox("模型服务商", list(llm.PROVIDERS.keys()), key="prov")
         d = llm.PROVIDERS[prov]
         st.text_input("接口地址", value=d["base_url"], key=f"base_{prov}")
-        st.text_input("模型名称 / 接入点编号", value=d["model"], key=f"model_{prov}")
+        st.text_input("主模型名称 / 接入点编号", value=d["model"], key=f"model_{prov}")
         st.text_input("接口密钥", type="password", key="api_key",
                       help="仅保存在当前浏览器会话中，不会写入仓库或服务器。")
         st.slider("生成温度（数值越低越严谨）", 0.0, 1.0, 0.6, 0.05, key="temperature")
-        st.caption("未填写接口密钥时不能生成小节正文；目录、配页、资源表、导出与体检功能不受影响。")
+        tier_on_ui = st.checkbox("启用模型分层提速（同一密钥，通用章节改用轻量模型）",
+                                 value=True, key="tier_enabled",
+                                 help="核心方案/技术/措施类章节仍用主模型；通用管理类章节改用下面的轻量模型。"
+                                      "轻量模型调用失败会自动降级主模型，不会中断生成。")
+        if f"fast_model_{prov}" not in st.session_state:
+            st.session_state[f"fast_model_{prov}"] = d.get("fast_model", "")
+        st.text_input("轻量模型名称（通用章节用，留空或失败自动用主模型）",
+                      key=f"fast_model_{prov}", disabled=not tier_on_ui,
+                      placeholder="火山方舟示例：doubao-seed-2-0-mini-260428")
+        st.slider("同时生成小节数（2~4 路并发，默认 3）", 2, 4, 3, 1, key="gen_workers",
+                  help="并发越高越快；若遇到接口限流或超时，可调低到 2。每批会自动按小节篇幅智能控制数量。")
+        st.caption("未填写接口密钥时不能生成小节正文；目录、配页、资源表、导出与体检功能不受影响。"
+                   "分层调用仍使用同一个接口地址和一个密钥，不增加第二个 API。")
     with st.expander("☁️ 断点云备份（可选 · GitHub 私有仓库）", expanded=False):
         st.caption("分节断点只是临时缓存：生成时逐节上传 GitHub 以便中断续跑；完整导出 Word 成功后默认自动删除对应云端文件，"
                    "7 天前未更新的过期断点也会自动清理，不会长期占用仓库。")
@@ -788,13 +803,32 @@ with t_gen:
     m1.metric("已生成小节", f"{done_u} / {total_u}")
     m2.metric("正文字数（估算）", f"{total_chars:,}")
     m3.metric("折合页数（估算）", f"{est_pages:.1f} / {plan['page_limit']:g}")
-    m4.metric("生成模式", f"大模型 · {cfg['model']}" if llm_on else "未配置接口（不可生成）")
+    tier_active = bool(llm_on and cfg.get("tier_enabled", True) and cfg.get("fast_model")
+                       and cfg.get("fast_model") != cfg.get("model"))
+    if not llm_on:
+        mode_label = "未配置接口（不可生成）"
+    elif tier_active:
+        mode_label = f"分层 · {cfg['model']}（主） + {cfg['fast_model']}（轻）"
+    else:
+        mode_label = f"大模型 · {cfg['model']}"
+    m4.metric("生成模式", mode_label)
 
     if not llm_on:
         st.error("尚未配置大模型接口，不能生成小节正文。请先在左侧「⚙️ 大模型接口设置」填写接口地址、模型名称和接口密钥；"
                  "目录、配页、资源表、导出与体检功能仍可使用。")
+    elif tier_active:
+        st.success(f"已配置大模型：{cfg['provider']} / 主模型 {cfg['model']} / 轻量模型 {cfg['fast_model']}（同一接口密钥；"
+                   "通用管理类章节用轻量模型，核心方案类仍用主模型，失败自动降级）")
+    elif cfg.get("tier_enabled", True) and not (cfg.get("fast_model") or "").strip():
+        st.success(f"已配置大模型：{cfg['provider']} / {cfg['model']}（未填写轻量模型，全部章节暂用主模型）")
     else:
-        st.success(f"已配置大模型：{cfg['provider']} / {cfg['model']}（接口密钥仅存于当前会话）")
+        st.success(f"已配置大模型：{cfg['provider']} / {cfg['model']}（模型分层未启用，全部章节用主模型）")
+
+    if tier_active:
+        _tier_fast = sum(1 for _ch, _u in all_units if writer.classify_tier(project, _ch, _u) == "fast")
+        _tier_core = total_u - _tier_fast
+        st.caption(f"模型分层预览：核心方案/技术类 {_tier_core} 节用主模型，通用管理类 {_tier_fast} 节用轻量模型"
+                   f"（同一接口地址与密钥；轻量模型失败自动降级主模型）。当前并发 {cfg.get('workers', 3)} 路，自动智能分批。")
 
     if st.session_state.get(f"gh_err_{pid_key}"):
         st.warning("GitHub 云备份提示：" + str(st.session_state.get(f"gh_err_{pid_key}"))[:240])
@@ -803,9 +837,57 @@ with t_gen:
 
     queue_key = f"gen_queue_{pid_key}"
     err_key = f"gen_err_{pid_key}"
+    err_map_key = f"gen_err_map_{pid_key}"
+    retry_key = f"gen_retry_{pid_key}"
+    retry_done_key = f"gen_retry_done_{pid_key}"
+    retry_note_key = f"gen_retry_note_{pid_key}"
     target_key = f"gen_target_{pid_key}"
     summary_key = f"gen_summary_{pid_key}"
+    stats_key = f"model_stats_{pid_key}"
 
+    stt = st.session_state.get(stats_key) or {}
+    if stt.get("by_model"):
+        rows = []
+        total_cost = 0.0
+        saved_cost = 0.0
+        unknown_price = False
+        for _m, _v in stt["by_model"].items():
+            _cost = llm.estimate_cost(_m, _v.get("prompt_tokens", 0), _v.get("completion_tokens", 0))
+            if _cost is None:
+                unknown_price = True
+                _cost_txt = "未内置单价"
+            else:
+                total_cost += _cost
+                _cost_txt = f"¥{_cost:.3f}"
+                if _m != cfg.get("model"):
+                    _alt = llm.estimate_cost(cfg.get("model"), _v.get("prompt_tokens", 0),
+                                             _v.get("completion_tokens", 0))
+                    if _alt is not None:
+                        saved_cost += max(0.0, _alt - _cost)
+            rows.append({
+                "模型": _m,
+                "生成节数": _v.get("calls", 0),
+                "输入 tokens": _v.get("prompt_tokens", 0),
+                "输出 tokens": _v.get("completion_tokens", 0),
+                "估算费用": _cost_txt,
+                "失败降级节数": _v.get("fallback", 0),
+            })
+        with st.expander("📊 模型分层与费用统计（当前会话）", expanded=False):
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            if total_cost > 0:
+                st.caption(f"累计估算费用约 ¥{total_cost:.2f}（按火山方舟公开在线推理单价估算，实际以账单为准"
+                           + (f"；分层调用相比全部使用主模型预计节省约 ¥{saved_cost:.2f}" if saved_cost > 0.001 else "")
+                           + ("；部分模型未内置单价未计入" if unknown_price else "") + "）。")
+            else:
+                st.caption("费用按火山方舟公开在线推理单价估算，未知模型不显示金额，实际以火山方舟账单为准。")
+            if stt.get("fallback_count"):
+                st.warning(f"有 {stt['fallback_count']} 节调用轻量模型失败，已自动降级为主模型完成。")
+            if st.button("清空本会话调用统计", key=f"clear_stats_{pid_key}"):
+                st.session_state.pop(stats_key, None)
+                st.rerun()
+
+    if st.session_state.get(retry_note_key):
+        st.info(str(st.session_state.get(retry_note_key)))
     if st.session_state.get(summary_key):
         _sm = st.session_state[summary_key]
         if _sm.get("ok") == _sm.get("total"):
@@ -836,8 +918,9 @@ with t_gen:
         go_sel = st.button("🚀 生成所选小节", width="stretch", disabled=running or not llm_on)
         go_all = st.button(f"▶️ 继续生成剩余（{len(pending_labels)} 节）", type="primary", width="stretch",
                            disabled=(not pending_labels) or running or not llm_on)
-    st.caption("防断线机制：每批只生成 3 节并立即落盘，然后自动续下一批直到队列完成；已完成的小节不会重复生成。"
-               "生成期间请勿关闭页面；若断线/刷新，重新打开后只补剩余小节。完整导出 Word 后默认自动清理断点缓存。")
+    st.caption("提速与防断线机制：按小节篇幅智能分批（短节约5节、常规约4节、长节约3节）并按左侧并发数同时生成，"
+               "每节完成即落盘并刷新；失败小节先跳过、主队列结束后自动补跑一轮。生成期间请勿关闭页面；"
+               "若断线/刷新，重新打开后只补剩余小节。完整导出 Word 后默认自动清理断点缓存。")
 
     def cloud_push_now():
         """把当前磁盘断点上传 GitHub；返回错误字符串或 None（供工作线程直接调用）。"""
@@ -851,25 +934,60 @@ with t_gen:
         except Exception as e:  # noqa
             return str(e)
 
-    BATCH_SIZE = 3
     BATCH_SECONDS = 240
 
+    def batch_size_for(ids):
+        """按小节平均目标字数决定单批数量：短节多带、长节少带，减少 rerun 次数又不超单批时限。"""
+        sample = [int(unit_by_id[i][1].get("chars") or 1500) for i in ids[:6] if i in unit_by_id]
+        avg = (sum(sample) / len(sample)) if sample else 1500
+        if avg <= 1200:
+            base = 5
+        elif avg <= 1800:
+            base = 4
+        else:
+            base = 3
+        workers = max(2, min(4, int(cfg.get("workers", 3))))
+        return max(1, min(base, workers + 2, len(ids)))
+
+    def record_model_meta(meta):
+        """在主线程汇总每个模型的调用节数、token 与降级情况（供费用估算）。"""
+        if not isinstance(meta, dict):
+            return
+        model = meta.get("model_used") or cfg.get("model") or "未知模型"
+        usage = meta.get("usage") or {}
+        data = st.session_state.get(stats_key) or {"by_model": {}, "fallback_count": 0, "sections": 0}
+        ent = data["by_model"].setdefault(model, {
+            "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "fallback": 0,
+        })
+        ent["calls"] += 1
+        ent["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+        ent["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+        if meta.get("fallback"):
+            ent["fallback"] += 1
+            data["fallback_count"] = int(data.get("fallback_count") or 0) + 1
+        data["sections"] = int(data.get("sections") or 0) + 1
+        st.session_state[stats_key] = data
+
     def run_batch(todo):
-        """生成一小批（≤BATCH_SIZE 节），每节完成即写盘；返回 (完成数, 错误列表)。"""
+        """生成一小批小节，每节完成即写盘；返回 (完成数, [(uid,错误)], [失败uid])。"""
         progress = st.progress(0.0, text=f"正在生成本批 {len(todo)} 节…")
         status_box = st.empty()
         errs = []
+        failed_ids = []
         done_n = 0
 
         def one(ch, u):
             last_err = None
             for attempt in range(2):
                 try:
-                    text, src = writer.generate_section(project, ch, u, cfg)
+                    cfg_call = dict(cfg)
+                    meta = {}
+                    cfg_call["_meta"] = meta
+                    text, src = writer.generate_section(project, ch, u, cfg_call)
                     if text and text.strip():
                         if not storage.save_section(pid_key, u["id"], text, src):
                             raise RuntimeError("断点写入磁盘失败（存储目录不可写）")
-                        return u["id"], text, src, cloud_push_now()
+                        return u["id"], text, src, cloud_push_now(), meta
                     last_err = RuntimeError("模型返回空内容")
                 except Exception as e:  # noqa
                     last_err = e
@@ -877,7 +995,8 @@ with t_gen:
                     time.sleep(min(3 * (attempt + 1), 8))
             raise last_err if last_err else RuntimeError("生成失败")
 
-        ex = ThreadPoolExecutor(max_workers=2)
+        workers = max(1, min(4, int(cfg.get("workers", 3)), len(todo)))
+        ex = ThreadPoolExecutor(max_workers=workers)
         futs = {ex.submit(one, ch, u): u for ch, u in todo}
         pending_futs = set(futs.keys())
         deadline = time.time() + BATCH_SECONDS
@@ -887,18 +1006,22 @@ with t_gen:
                 if remain <= 0:
                     for fut in pending_futs:
                         u = futs[fut]
-                        errs.append(f"{u['num']}{u['title']}：超过 {BATCH_SECONDS} 秒未返回，已跳过（可重试）")
+                        msg = f"超过 {BATCH_SECONDS} 秒未返回，已跳过并转入补跑"
+                        errs.append((u["id"], msg))
+                        failed_ids.append(u["id"])
                     break
                 done_set, pending_futs = wait(pending_futs, timeout=min(5.0, remain), return_when=FIRST_COMPLETED)
                 for fut in done_set:
                     u = futs[fut]
                     try:
-                        uid, text, src, gh_err = fut.result()
+                        uid, text, src, gh_err, meta = fut.result()
                         sections[uid] = {"text": text, "source": src}
+                        record_model_meta(meta)
                         if gh_err:
                             st.session_state[f"gh_err_{pid_key}"] = "云备份上传失败：" + gh_err
                     except Exception as e:  # noqa
-                        errs.append(f"{u['num']}{u['title']}：{e}")
+                        errs.append((u["id"], str(e)))
+                        failed_ids.append(u["id"])
                     done_n += 1
                     progress.progress(min(1.0, done_n / max(1, len(todo))),
                                       text=f"本批已完成 {done_n}/{len(todo)} 节（逐节落盘，中断后只补未生成的）")
@@ -910,7 +1033,7 @@ with t_gen:
         for uid in [u["id"] for _, u in todo]:
             if (sections.get(uid) or {}).get("text"):
                 st.session_state.pop(f"ta_{pid_key}_{uid}", None)
-        return done_n, errs
+        return done_n, errs, failed_ids
 
     # 按钮：入队（不直接跑完，统一走下面的分批自动推进）
     start_ids = None
@@ -925,28 +1048,54 @@ with t_gen:
             st.session_state[queue_key] = list(start_ids)
             st.session_state[target_key] = list(start_ids)
             st.session_state[err_key] = []
+            st.session_state[err_map_key] = {}
+            st.session_state[retry_key] = []
+            st.session_state[retry_done_key] = False
+            st.session_state.pop(retry_note_key, None)
             st.session_state.pop(summary_key, None)
             queue = list(start_ids)
         else:
             st.info("所选小节均已生成，无需重复生成。")
 
-    # 自动分批推进：每批 ≤ BATCH_SIZE 节 → 落盘 → st.rerun 续下一批；未配置接口时不允许启动生成
+    # 自动智能分批推进：短节多节/批、长节少节/批 → 按并发数同时生成 → 落盘 → rerun 续下一批
     if queue and llm_on:
-        batch_ids, rest = queue[:BATCH_SIZE], queue[BATCH_SIZE:]
+        _bs = batch_size_for(queue)
+        batch_ids, rest = queue[:_bs], queue[_bs:]
         todo = [(unit_by_id[i][0], unit_by_id[i][1]) for i in batch_ids]
-        _ok, _errs = run_batch(todo)
-        if _errs:
-            st.session_state[err_key] = list(st.session_state.get(err_key) or []) + _errs
+        _ok, _errs, _failed = run_batch(todo)
+        emap = dict(st.session_state.get(err_map_key) or {})
+        for uid, msg in _errs:
+            emap[uid] = msg
+        for uid in batch_ids:
+            if (sections.get(uid) or {}).get("text"):
+                emap.pop(uid, None)
+        st.session_state[err_map_key] = emap
+        if _failed:
+            deferred = list(dict.fromkeys((st.session_state.get(retry_key) or []) + list(_failed)))
+            st.session_state[retry_key] = [i for i in deferred if not (sections.get(i) or {}).get("text")]
         st.session_state[queue_key] = rest
         if rest:
             st.rerun()
         else:
             targets = st.session_state.get(target_key) or batch_ids
-            ok_total = sum(1 for uid in targets if (sections.get(uid) or {}).get("text"))
-            st.session_state[summary_key] = {"ok": ok_total, "total": len(targets),
-                                             "errors": list(st.session_state.get(err_key) or [])}
-            st.session_state[queue_key] = []
-            st.rerun()
+            retry_ids = [i for i in (st.session_state.get(retry_key) or [])
+                         if i in unit_by_id and not (sections.get(i) or {}).get("text")]
+            if retry_ids and not st.session_state.get(retry_done_key):
+                st.session_state[queue_key] = retry_ids
+                st.session_state[retry_key] = []
+                st.session_state[retry_done_key] = True
+                st.session_state[retry_note_key] = (
+                    f"主队列已完成；检测到 {len(retry_ids)} 个失败/超时小节，正在自动补跑一轮（仅补这些未完成小节）…")
+                st.rerun()
+            else:
+                ok_total = sum(1 for uid in targets if (sections.get(uid) or {}).get("text"))
+                errors = [f"{unit_by_id[uid][1]['num']}{unit_by_id[uid][1]['title']}：{msg}"
+                          for uid, msg in emap.items() if uid in targets and not (sections.get(uid) or {}).get("text")]
+                st.session_state[summary_key] = {"ok": ok_total, "total": len(targets), "errors": errors}
+                st.session_state[queue_key] = []
+                st.session_state[retry_key] = []
+                st.session_state.pop(retry_note_key, None)
+                st.rerun()
 
     # 数据管理：备份 / 恢复 / 清空
     with st.expander("💾 已保存正文管理（备份 / 恢复 / 清空）", expanded=False):
@@ -1223,7 +1372,7 @@ with t_about:
         ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：自动识别页数限制、暗标/明标规则、评分项、清单项；解析施工图 PDF 得到图纸目录、专业构成、设计参数，并可提炼图纸会审要点"),
         ("2. 依据评审项生成目录，按分值分配页数", "④ 目录与页数：按评分分值占比自动配页、折算目标字数，逐章展开二级目录"),
         ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑥ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
-        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：必须配置大模型接口后逐小节生成正文（自动注入图纸要点）；逐节落盘自动保存，分批（每批3节）自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、备份恢复与可选 GitHub 私有仓库临时云备份"),
+        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：必须配置大模型接口后逐小节生成正文（自动注入图纸要点）；支持单 Key 模型分层提速（核心方案/技术类用主模型、通用管理类用 doubao-seed-2-0-mini-260428 轻量模型，失败自动降级，实时统计 token 与估算费用）；按篇幅智能分批（短节5节/常规4节/长节3节）+ 2~4 路并发，失败小节自动后置补跑一轮；逐节落盘自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、备份恢复与可选 GitHub 私有仓库临时云备份"),
         ("5. 大篇幅标书扩展三、四级目录分块生成", "⑤ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
         ("6. 暗标格式与内容一致性质检", "⑦ 体检：暗标 16 项暗标合规检查（含全文无空格、中文标点、孤行控制关闭、允许西文在单词中间换行）；明标核对通用模板格式、封面、目录、页眉页码与完整性"),
         ("7. 导出合规技术标", "⑦ 导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word；导出成功后自动清理本地与云端分节缓存（默认开启，可关闭）"),
@@ -1251,7 +1400,8 @@ with t_about:
     with st.expander("大模型接口配置示例（火山方舟 / DeepSeek）"):
         st.code("""# 火山方舟（豆包）
 接口地址: https://ark.cn-beijing.volces.com/api/v3
-模型名称: 控制台创建的推理接入点编号（如 ep-2025xxxx）或支持的模型名
+主模型名称: doubao-seed-2-1-lite-260915（或控制台创建的推理接入点编号）
+轻量模型名称: doubao-seed-2-0-mini-260428（与主模型共用同一接口地址和密钥；未开通则自动降级主模型）
 接口密钥: 在火山方舟控制台获取
 
 # DeepSeek
@@ -1263,4 +1413,4 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.6 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增：暗标全文无空格与全中文标点、关闭孤行控制、开启西文单词中间换行、横道图细线、招标文件附表格式与防跨页断行；16 项暗标体检 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.7 · 依据三套真实招标文件整理（两套暗标 + 一套明标） · 新增：单 Key 模型分层提速（核心章节主模型/通用章节 doubao-seed-2-0-mini-260428 轻量模型、失败自动降级、调用统计与估算费用）；按篇幅智能分批 + 2~4 路并发、失败小节自动后置补跑；暗标全文无空格、中文标点、孤行控制与西文换行、横道图细线、招标文件附表格式与 16 项体检 · 仅用于内部技术标编制辅助")
