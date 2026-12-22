@@ -5,19 +5,29 @@ on:
       - '.sync_v17_trigger'
 permissions:
   contents: write
+  actions: write
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
+      - name: Cancel previous stuck run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run cancel 50949942209 || true
       - uses: actions/checkout@v4
       - name: Download updated files
         run: |
-          curl -fsSL "https://aka.doubaocdn.com/s/XMRJEuqOgW" -o app.py
-          curl -fsSL "https://aka.doubaocdn.com/s/TJcfVs4eiV" -o core/writer.py
-          curl -fsSL "https://aka.doubaocdn.com/s/8UreQVs8zk" -o core/llm.py
-          curl -fsSL "https://aka.doubaocdn.com/s/oV5bWZO3Jz" -o README.md
+          set -e
+          for item in "https://aka.doubaocdn.com/s/XMRJEuqOgW app.py" "https://aka.doubaocdn.com/s/TJcfVs4eiV core/writer.py" "https://aka.doubaocdn.com/s/8UreQVs8zk core/llm.py" "https://aka.doubaocdn.com/s/oV5bWZO3Jz README.md"; do
+            set -- $item
+            echo "Downloading $2 ..."
+            curl -4 -fL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 2 "$1" -o "$2"
+            ls -l "$2"
+          done
       - name: Commit and push
         run: |
+          set -e
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add app.py core/writer.py core/llm.py README.md
