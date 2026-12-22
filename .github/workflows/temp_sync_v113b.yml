@@ -1,0 +1,28 @@
+name: temp-sync-v113b
+on:
+  push:
+    paths:
+      - .github/workflows/temp_sync_v113b.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Download updated files
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/RjCVOJa8EU" -o app.py
+          curl -fsSL "https://aka.doubaocdn.com/s/v6hWkVbU49" -o core/gh_backup.py
+          curl -fsSL "https://aka.doubaocdn.com/s/3j5CJo36r1" -o README.md
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app.py core/gh_backup.py README.md
+          if git diff --cached --quiet; then echo "no changes"; else git commit -m "feat: v1.13 增加旧版共享断点 legacy 恢复入口"; git push; fi
