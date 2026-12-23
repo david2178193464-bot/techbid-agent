@@ -203,7 +203,7 @@ def clear_workspace_data(namespace: str) -> int:
     safe_ns = "".join(c for c in str(namespace or "") if c.isalnum() or c in "-_")
     if not safe_ns:
         return 0
-    prefixes = (f"sections_{safe_ns}__", f"final_sections_{safe_ns}__", f"drawings_{safe_ns}__")
+    prefixes = (f"sections_{safe_ns}__", f"final_sections_{safe_ns}__", f"drawings_{safe_ns}__", f"directions_{safe_ns}__")
     n = 0
     with _LOCK:
         try:
@@ -303,6 +303,39 @@ def save_drawings(pid: str, data: dict) -> bool:
 
 def clear_drawings(pid: str) -> bool:
     path = _path(_drawings_file(pid))
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+        return True
+    except OSError:
+        return False
+
+# --------------------------------------------------------------------------- #
+# 章节/小节写作方向（手动或 AI 生成，跟随工作区+项目持久化）
+# --------------------------------------------------------------------------- #
+def _directions_file(pid: str) -> str:
+    return f"directions_{pid}.json"
+
+
+def load_directions(pid: str) -> dict:
+    data = load_json(_directions_file(pid), {})
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k, v in data.items():
+        if isinstance(v, str) and v.strip():
+            out[str(k)] = v.strip()
+    return out
+
+
+def save_directions(pid: str, data: dict) -> bool:
+    clean = {str(k): str(v).strip() for k, v in (data or {}).items() if str(v).strip()}
+    with _LOCK:
+        return save_json(_directions_file(pid), clean)
+
+
+def clear_directions(pid: str) -> bool:
+    path = _path(_directions_file(pid))
     try:
         if os.path.exists(path):
             os.remove(path)

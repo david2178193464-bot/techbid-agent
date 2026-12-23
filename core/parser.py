@@ -168,19 +168,85 @@ DEFAULT_OUTLINE = [
 # --------------------------------------------------------------------------- #
 # 工程量清单解析
 # --------------------------------------------------------------------------- #
+def _extract_single_projects(pages_lines: list) -> list:
+    """从“工程项目清单汇总表/单项工程费汇总表”提取单体顺序和名称。"""
+    out = []
+    for lines in pages_lines[:60]:
+        joined = "\n".join(lines)
+        if "工程项目清单汇总表" not in joined and "单项工程费汇总表" not in joined:
+            continue
+        i = 0
+        while i < len(lines):
+            ln = lines[i].strip()
+            # 形式一：编号、名称、合计分三行
+            if re.fullmatch(r"[1-9]\d?", ln) and i + 1 < len(lines):
+                nxt = lines[i + 1].strip()
+                m = re.match(r"^(.+?)\s*合计$", nxt)
+                if m and len(m.group(1)) <= 30:
+                    nm = m.group(1).strip()
+                    if nm and not nm.endswith(("工程费", "设备费")) and (int(ln), nm) not in out:
+                        out.append((int(ln), nm))
+                    i += 2
+                    continue
+            # 形式二：1 215#学生宿舍 合计
+            m = re.match(r"^\s*([1-9]\d?)\s+(.+?)\s*合计\s*$", ln)
+            if m and len(m.group(2)) <= 30 and (int(m.group(1)), m.group(2).strip()) not in out:
+                out.append((int(m.group(1)), m.group(2).strip()))
+            i += 1
+        if out:
+            break
+    # 过滤掉“工程费/设备费/税金”等子行，保持序号稳定
+    cleaned = []
+    seen_no = set()
+    for no, nm in sorted(out, key=lambda x: x[0]):
+        nm = re.sub(r"\s+", "", nm).strip("：:;；，,")
+        if not nm or nm.endswith(("工程费", "设备费及其税金", "合计")):
+            continue
+        if no not in seen_no:
+            seen_no.add(no)
+            cleaned.append({"no": no, "name": nm})
+    return cleaned
+
+
 def parse_boq(data: bytes, max_pages: int = None) -> dict:
-    """解析工程量清单 PDF，返回清单项与汇总（按项目编码识别，容错式解析）。"""
+    """解析工程量清单 PDF，返回清单项与汇总（按项目编码识别，容错式解析）。
+
+    同时识别“工程项目清单汇总表”中的单体顺序，以及 ``1.1[建筑工程]`` 这类
+    单位工程专业标记，为后续按 GB50300 区分单位工程（单体）/分部工程提供依据。
+    """
     import fitz
     doc = fitz.open(stream=data, filetype="pdf")
     n = len(doc) if max_pages is None else min(len(doc), max_pages)
-    items = []
-    cur_unit = None
+    pages_lines = []
     for pi in range(n):
-        lines = [l.strip() for l in doc[pi].get_text().split("\n") if l.strip()]
+        pages_lines.append([l.strip() for l in doc[pi].get_text().split("\n") if l.strip()])
+    single_projects = _extract_single_projects(pages_lines)
+    single_by_no = {s["no"]: s["name"] for s in single_projects}
+
+    items = []
+    cur_specialty = None
+    cur_major = None
+    for pi in range(n):
+        lines = pages_lines[pi]
+        # 识别单位工程专业标题，如 “1. 1.1[建筑工程]”“1. 2.1[建筑工程]”
+        for l in lines[:8]:
+            m = re.match(r"^\d+\.\s*(\d+)\.(\d+)\s*[\[【]([^\]】]{2,30})[\]】]", l)
+            if m:
+                cur_major = int(m.group(1))
+                cur_specialty = m.group(3).strip()
+                break
+            m2 = re.search(r"(\d+)\.(\d+)\s*[\[【]([^\]】]{2,30})[\]】]", l)
+            if m2 and ("工程" in m2.group(3) or "暂列" in m2.group(3)):
+                cur_major = int(m2.group(1))
+                cur_specialty = m2.group(3).strip()
+                break
         for l in lines:
             m = re.search(r"工程名称[:：]\s*(\S+)", l)
             if m:
-                cur_unit = m.group(1)
+                val = m.group(1).strip()
+                # 汇总页的工程名称是项目名，不覆盖当前专业；专业页才更新
+                if val and not any(k in val for k in ("有限公司", "项目", "标段", "工程名称")):
+                    cur_specialty = val
         for idx, l in enumerate(lines):
             if not (CODE_RE.match(l) and len(l) >= 10):
                 continue
@@ -198,15 +264,18 @@ def parse_boq(data: bytes, max_pages: int = None) -> dict:
                 qv = float(q)
             except Exception:
                 qv = None
-            items.append({"unit_project": cur_unit or "未分类", "code": l, "name": name,
-                          "unit": u or "", "qty": qv})
+            single = single_by_no.get(cur_major, "") if cur_major is not None else ""
+            items.append({"unit_project": cur_specialty or "未分类",
+                          "specialty": cur_specialty or "未分类",
+                          "single_project": single,
+                          "code": l, "name": name, "unit": u or "", "qty": qv})
     by_unit = Counter(it["unit_project"] for it in items)
     agg = defaultdict(float)
     for it in items:
         if it["qty"] is not None:
-            agg[(it["unit_project"], it["name"], it["unit"])] += it["qty"]
-    top = sorted([{"unit_project": k[0], "name": k[1], "unit": k[2], "qty": round(v, 2)}
-                  for k, v in agg.items()], key=lambda x: -x["qty"])[:60]
+            agg[(it["single_project"], it["unit_project"], it["name"], it["unit"])] += it["qty"]
+    top = sorted([{"single_project": k[0], "unit_project": k[1], "name": k[2], "unit": k[3], "qty": round(v, 2)}
+                  for k, v in agg.items()], key=lambda x: -x["qty"])[:80]
     # 主要材料/工程量关键词汇总
     kw = {"混凝土(m³)": [], "钢筋(t)": [], "模板(m²)": [], "防水(m²)": [], "砌体(m³)": [], "抹灰(m²)": []}
     for it in items:
@@ -227,5 +296,6 @@ def parse_boq(data: bytes, max_pages: int = None) -> dict:
             kw["抹灰(m²)"].append(q)
     key_qty = {k: round(sum(v), 1) for k, v in kw.items() if v}
     return {"item_count": len(items), "items": items,
+            "single_projects": single_projects,
             "unit_projects": [{"name": k, "items": v} for k, v in by_unit.most_common()],
             "top_items": top, "key_qty": key_qty}

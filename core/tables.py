@@ -15,6 +15,46 @@ def _is_env(project: dict) -> bool:
     return project.get("tables_profile") == "environmental"
 
 
+def _ptype(project: dict) -> str:
+    try:
+        from core import boq as _b
+        return project.get("project_type") or _b.detect_project_type(project)
+    except Exception:
+        return "building"
+
+
+_BUILDING_ONLY_MECH = {"塔式起重机", "施工升降机", "电动吊篮", "干混砂浆罐", "混凝土输送泵",
+                       "木工圆锯", "水泥土桩成桩机械"}
+
+
+def _extra_mech(ptype: str, project: dict) -> list:
+    corpus = str(project.get("name", "")) + str(project.get("scope", "")) + str(project.get("scale", ""))
+    base = {
+        "municipal": [
+            {"name": "沥青混凝土摊铺机", "model": "WBL60", "qty": 1, "power": "75", "capacity": "摊铺宽度2.5～6m", "use": "道路沥青面层摊铺"},
+            {"name": "双钢轮压路机", "model": "XD133", "qty": 1, "power": "85", "capacity": "工作质量13t", "use": "沥青面层及基层碾压"},
+            {"name": "稳定土厂拌设备", "model": "WBZ500", "qty": 1, "power": "120", "capacity": "500t/h", "use": "水泥稳定碎石基层拌和"},
+            {"name": "汽车起重机", "model": "25t", "qty": 1, "power": "—", "capacity": "额定起重量25t", "use": "管道、检查井及构件吊装"},
+        ],
+        "farmland": [
+            {"name": "推土机", "model": "SD16", "qty": 2, "power": "120", "capacity": "160马力", "use": "土地平整及土方推运"},
+            {"name": "平地机", "model": "PY180", "qty": 1, "power": "132", "capacity": "铲刀宽3.7m", "use": "田面及田间道路整平"},
+            {"name": "深松旋耕机", "model": "1SZL-250", "qty": 2, "power": "—", "capacity": "耕深30～40cm", "use": "耕作层深松与土壤改良"},
+            {"name": "渠道衬砌机", "model": "QL-800", "qty": 1, "power": "22", "capacity": "衬砌宽度0.8m", "use": "灌溉渠道混凝土衬砌"},
+            {"name": "钻井机", "model": "SPJ-300", "qty": 1, "power": "37", "capacity": "成井深度300m", "use": "机井及观测井施工"},
+        ],
+        "power": [
+            {"name": "抱杆/落地组塔设备", "model": "12t落地抱杆", "qty": 2, "power": "—", "capacity": "额定吊重12t", "use": "铁塔组立"},
+            {"name": "张力放线机", "model": "SA-YQ90", "qty": 1, "power": "45", "capacity": "牵引力90kN", "use": "导线张力放线"},
+            {"name": "牵引机", "model": "SA-YQ180", "qty": 1, "power": "110", "capacity": "牵引力180kN", "use": "架线牵引"},
+            {"name": "汽车起重机", "model": "50t", "qty": 1, "power": "—", "capacity": "额定起重量50t", "use": "设备及塔材吊装"},
+        ],
+    }.get(ptype, [])
+    if "顶管" in corpus and ptype == "municipal":
+        base.append({"name": "泥水平衡顶管机", "model": "NPD-800", "qty": 1, "power": "45", "capacity": "管径DN800", "use": "过路顶管施工"})
+    return base
+
+
 def mech_table(project: dict) -> dict:
     buildings = int(project.get("buildings") or 1)
     f = _factor(project)
@@ -23,10 +63,16 @@ def mech_table(project: dict) -> dict:
         for i, r in enumerate(kb.TEMPLATES["env_mech"], 1):
             rows.append([i, r["name"], r["model"], int(r["qty"]), "中国", "2024", r["power"], r["capacity"], r["use"], ""])
     else:
-        for i, r in enumerate(kb.TEMPLATES["mech"], 1):
-            if r["scale"] == "building":
+        pt = _ptype(project)
+        selected = list(kb.TEMPLATES["mech"])
+        if pt in ("municipal", "farmland", "power"):
+            selected = [r for r in selected if r["name"] not in _BUILDING_ONLY_MECH]
+            selected = selected + _extra_mech(pt, project)
+        for i, r in enumerate(selected, 1):
+            _sc = r.get("scale", "fixed")
+            if _sc == "building":
                 qty = int(r["qty"]) * max(1, buildings)
-            elif r["scale"] == "area":
+            elif _sc == "area":
                 qty = max(1, int(round(r["qty"] * f)))
             else:
                 qty = int(r["qty"])
@@ -44,7 +90,21 @@ def instrument_table(project: dict) -> dict:
         for i, r in enumerate(kb.TEMPLATES["env_instruments"], 1):
             rows.append([i, r["name"], r["model"], int(r["qty"]), "中国", "2025", r["hours"], r["use"], ""])
     else:
-        for i, r in enumerate(kb.TEMPLATES["instruments"], 1):
+        pt = _ptype(project)
+        insts = list(kb.TEMPLATES["instruments"])
+        if pt in ("municipal", "farmland", "power"):
+            drop = {"混凝土回弹仪", "钢筋保护层测定仪", "楼板测厚仪", "砂浆试模", "标准养护箱", "激光垂准仪"}
+            insts = [r for r in insts if r["name"] not in drop]
+            if pt == "municipal":
+                insts += [{"name": "管道闭水试验装置", "model": "定制DN300～DN1200", "qty": 2, "hours": "—", "use": "排水管道闭水/严密性试验"},
+                          {"name": "压实度检测仪", "model": "灌砂法/核子密度仪", "qty": 2, "hours": "—", "use": "路基及回填压实度检测"}]
+            elif pt == "farmland":
+                insts += [{"name": "土壤水分/养分速测仪", "model": "TZS-2X", "qty": 2, "hours": "—", "use": "耕作层土壤检测"},
+                          {"name": "渠道流量计", "model": "LDB-50", "qty": 2, "hours": "—", "use": "灌溉渠道流量复核"}]
+            elif pt == "power":
+                insts += [{"name": "接地电阻测试仪", "model": "ZC-8", "qty": 3, "hours": "150", "use": "铁塔及变电站接地电阻测试"},
+                          {"name": "绝缘电阻测试仪", "model": "ZC-7", "qty": 3, "hours": "150", "use": "电气设备绝缘检测"}]
+        for i, r in enumerate(insts, 1):
             qty = max(1, int(round(int(r["qty"]) * min(1.6, max(0.8, f)))))
             rows.append([i, r["name"], r["model"], qty, "中国", "2025", r["hours"], r["use"], ""])
     return {"key": "instruments", "title": "拟配备本工程的试验和检测仪器设备表",
@@ -55,6 +115,42 @@ def instrument_table(project: dict) -> dict:
 
 def labor_table(project: dict) -> dict:
     env = _is_env(project)
+    pt = _ptype(project)
+    if not env and pt in ("municipal", "farmland", "power"):
+        cfg = {
+            "municipal": {
+                "stages": ["施工准备", "道路工程", "管网工程", "附属工程", "收尾验收"],
+                "rows": [("管理人员", [8, 8, 8, 6, 4]), ("测量工", [2, 3, 3, 2, 1]),
+                         ("机械操作工", [4, 12, 10, 6, 2]), ("管道工", [0, 0, 14, 4, 2]),
+                         ("钢筋工", [0, 6, 8, 2, 0]), ("混凝土工", [0, 10, 8, 4, 0]),
+                         ("瓦工/铺装工", [0, 6, 2, 10, 2]), ("电工", [0, 2, 3, 4, 2]),
+                         ("焊工", [0, 2, 2, 2, 0]), ("司机", [3, 8, 6, 4, 2]), ("普工", [8, 16, 16, 14, 6])],
+            },
+            "farmland": {
+                "stages": ["施工准备", "土地平整", "灌溉与排水", "田间道路", "防护与收尾"],
+                "rows": [("管理人员", [6, 6, 6, 6, 4]), ("测量工", [2, 2, 3, 2, 1]),
+                         ("机械操作工", [3, 12, 8, 8, 2]), ("瓦工", [0, 0, 12, 6, 2]),
+                         ("混凝土工", [0, 0, 8, 6, 0]), ("管道工", [0, 0, 8, 0, 1]),
+                         ("电工", [0, 1, 2, 1, 1]), ("植树/绿化工", [0, 0, 0, 0, 8]),
+                         ("司机", [2, 6, 4, 5, 2]), ("普工", [6, 12, 14, 10, 6])],
+            },
+            "power": {
+                "stages": ["施工准备", "基础工程", "组塔工程", "架线工程", "电气调试收尾"],
+                "rows": [("管理人员", [8, 8, 8, 8, 5]), ("测量工", [3, 2, 2, 2, 1]),
+                         ("钢筋工", [0, 8, 2, 0, 0]), ("混凝土工", [0, 8, 2, 0, 0]),
+                         ("机械操作工", [2, 4, 6, 4, 2]), ("起重工", [0, 4, 10, 4, 0]),
+                         ("高空作业工", [0, 0, 12, 14, 4]), ("电工", [1, 2, 4, 8, 8]),
+                         ("焊工", [0, 4, 6, 2, 2]), ("普工", [6, 10, 10, 10, 4])],
+            },
+        }[pt]
+        stages = cfg["stages"]
+        rows = [[name] + counts + [max(counts)] for name, counts in cfg["rows"]]
+        totals = [sum(counts[i] for _, counts in cfg["rows"]) for i in range(len(stages))]
+        peak_all = sum(max(counts) for _, counts in cfg["rows"])
+        rows.append(["合计"] + totals + [peak_all])
+        return {"key": "labor", "title": "拟投入本工程的劳动力计划表",
+                "columns": ["工种"] + stages + ["高峰人数"],
+                "rows": rows, "widths": [1.8] + [1.85] * len(stages) + [1.2]}
     stages = kb.TEMPLATES["env_labor_stages"] if env else kb.TEMPLATES["labor_stages"]
     f = _factor(project)
     rows = []
@@ -78,11 +174,22 @@ def labor_table(project: dict) -> dict:
 
 def hazard_table(project: dict) -> dict:
     rows = []
+    try:
+        from core import analysis as _an
+        hz = _an.detect_hazards(project)
+    except Exception:
+        hz = []
+    if hz:
+        for i, h in enumerate(hz, 1):
+            rows.append([i, h["name"], h["level"], h["part"], h["trigger"], h["control"]])
+        return {"key": "hazards", "title": "本工程危大工程与超危大工程清单及管控措施表",
+                "columns": ["序号", "工程名称", "类别", "所在部位", "判定条件/规模", "主要管控要点"],
+                "rows": rows, "widths": [0.7, 3.4, 1.5, 2.0, 3.6, 5.8]}
     for i, h in enumerate(kb.TEMPLATES["env_hazards"] if _is_env(project) else kb.TEMPLATES["hazards"], 1):
-        rows.append([i, h["name"], h["part"], h["category"], h["risk"], h["control"]])
-    return {"key": "hazards", "title": "本工程危大工程清单及管控措施表",
-            "columns": ["序号", "危大工程名称", "所在部位", "类别", "主要风险", "管控要点"],
-            "rows": rows, "widths": [0.8, 4.4, 2.4, 1.1, 3.1, 5.2]}
+        rows.append([i, h["name"], "危大工程", h["part"], h["category"], h["risk"] + "；" + h["control"]])
+    return {"key": "hazards", "title": "本工程危大工程与超危大工程清单及管控措施表",
+            "columns": ["序号", "工程名称", "类别", "所在部位", "判定条件/规模", "主要管控要点"],
+            "rows": rows, "widths": [0.7, 3.4, 1.5, 2.0, 3.6, 5.8]}
 
 
 def target_table(project: dict) -> dict:

@@ -157,6 +157,45 @@ def unit_number(project, ci: int, si: int) -> str:
     return f"{ci + 1}.{si + 1}"
 
 
+# 章内小节经验权重：核心方案/工程概况/危大工程适当加权，附表与一般管理适当减权
+_UNIT_WEIGHT_RULES = [
+    ("工程概况", 2.0), ("施工部署", 1.5), ("总体施工", 1.5), ("主要施工方法", 1.8),
+    ("施工方案", 1.6), ("施工工艺", 1.5), ("危大工程", 1.5), ("超危大", 1.8),
+    ("重点难点", 1.5), ("特殊做法", 1.5), ("非常规", 1.5), ("质量通病", 1.2),
+    ("附表", 0.65), ("计划表", 0.75), ("设备表", 0.7), ("仪器设备表", 0.7),
+    ("劳动力计划", 0.8), ("现场平面布置", 1.2), ("施工进度", 1.2), ("横道图", 0.8),
+    ("编制依据", 0.8), ("管理制度", 0.85), ("岗位职责", 0.85), ("应急", 1.1),
+]
+
+
+def experience_unit_weight(title: str, ptype: str = "") -> float:
+    t = str(title or "")
+    w = 1.0
+    for k, val in _UNIT_WEIGHT_RULES:
+        if k in t:
+            w = max(w, val)
+    if ptype in ("environmental",) and any(k in t for k in ("修复", "清挖", "防渗", "渗滤液")):
+        w = max(w, 1.8)
+    if ptype in ("municipal",) and any(k in t for k in ("道路", "管网", "管道", "顶管", "沟槽")):
+        w = max(w, 1.6)
+    if ptype in ("farmland",) and any(k in t for k in ("土地平整", "灌溉", "田间道路")):
+        w = max(w, 1.6)
+    if ptype in ("power",) and any(k in t for k in ("基础", "组塔", "架线", "跨越")):
+        w = max(w, 1.6)
+    return w
+
+
+def recommend_sections(score: float, pages: float) -> int:
+    """按经验/常见中标技术标结构，给出本章建议小节数（不以分值机械均分）。"""
+    # 常见技术标：每小节约2～3页；高分值方案章可到10～14节，低分值管理章6～9节
+    base = max(4, min(16, int(round(float(pages) / 2.4))))
+    if float(score) >= 15:
+        base = max(base, 8)
+    elif float(score) >= 10:
+        base = max(base, 6)
+    return base
+
+
 def build_plan(project: dict, page_limit: float = None, outline: list = None):
     """按评分分值权重生成目录与页数分配。
 
@@ -177,14 +216,25 @@ def build_plan(project: dict, page_limit: float = None, outline: list = None):
         if not children:
             continue
         c_pages = ch_pages[ci]
-        u_pages = _alloc(c_pages, [1] * len(children), precision=0.5)
+        _ptype = project.get("project_type") or ""
+        _weights = []
+        for _it in children:
+            if isinstance(_it, dict):
+                _t = _it.get("title", "")
+                _w = float(_it.get("weight") or experience_unit_weight(_t, _ptype))
+            else:
+                _t = str(_it)
+                _w = experience_unit_weight(_t, _ptype)
+            _weights.append(max(0.5, _w))
+        u_pages = _alloc(c_pages, _weights, precision=0.5)
         units = []
         for si, title in enumerate(children):
             if isinstance(title, dict):
                 t = title.get("title", "")
-                w = float(title.get("weight") or 1)
+                w = float(title.get("weight") or experience_unit_weight(t, _ptype))
             else:
-                t, w = str(title), 1.0
+                t = str(title)
+                w = experience_unit_weight(t, _ptype)
             pg = u_pages[si]
             units.append({
                 "id": f"{ci + 1}-{si + 1}",
@@ -192,6 +242,7 @@ def build_plan(project: dict, page_limit: float = None, outline: list = None):
                 "title": t,
                 "pages": pg,
                 "chars": int(pg * CHARS_PER_PAGE),
+                "weight": round(w, 2),
                 "points": points_for(t, chapter_no=str(ch.get("no", ""))),
                 "hint": OUTLINE_HINTS.get(project.get("id", ""), {}).get(t, []),
             })
@@ -202,10 +253,55 @@ def build_plan(project: dict, page_limit: float = None, outline: list = None):
             "score": float(ch.get("score") or 0),
             "pages": c_pages,
             "chars": int(c_pages * CHARS_PER_PAGE),
+            "recommended_sections": recommend_sections(float(ch.get("score") or 0), c_pages),
             "units": units,
         })
     return {"chapters": chapters, "total_pages": round(sum(c["pages"] for c in chapters), 2),
             "page_limit": limit}
+
+
+# 从 D:\标\例子 中多套中标技术标整理出的模块化写作深度要求（与知识库要点合并）
+_EXAMPLE_POINTS = [
+    (("工程概况",), [
+        "按“工程基本信息 → 总概况 → 具体工程概况”三层组织：总概况写项目类型、建设规模、单体组成、专业构成、合同范围及界面、建设条件",
+        "具体工程概况按单位工程（单体）→分部工程逐项写主要施工内容、清单工程量、设计参数和特殊做法，避免只写空泛描述",
+        "图纸、招标文件、工程量清单数据交叉核对，图纸未明确处注明“按设计图纸及会审确认”，不得编造数值",
+    ]),
+    (("施工部署", "总体施工"), [
+        "明确项目管理组织机构、主要岗位职责与分包管理界面，附施工部署原则和总体流程",
+        "按单体、楼层、施工段划分流水段，说明各阶段插入条件、工序衔接和垂直运输/平面协调",
+        "针对多单体平行施工、工期紧、专业交叉等难点提出资源与组织保障",
+    ]),
+    (("主要施工方法", "施工方案", "施工工艺", "分项工程"), [
+        "每个分项按“施工准备→工艺流程→操作要点→质量控制与验收→安全环保及成品保护”闭环展开",
+        "结合本单体清单工程量、设计参数和图纸做法写明材料选型、机具配置、施工顺序和检验标准",
+        "对特殊工艺、危大工程和常见质量通病单独展开专项措施，不只列名称",
+    ]),
+    (("质量保证", "质量控制", "质量通病"), [
+        "质量目标分解到单位工程、分部工程和分项工程，明确检验批划分、验收程序与责任人",
+        "落实样板引路、三检制、隐蔽验收、材料进场验收、见证取样、质量例会与奖惩制度",
+        "按本工程分部工程逐项写质量通病防治（渗漏、裂缝、空鼓、标高偏差等）及成品保护",
+    ]),
+    (("安全生产", "文明施工", "安全技术", "危大工程", "消防", "应急"), [
+        "危大工程与超危大工程分开列明清单、部位、判定条件、专项方案编审及专家论证计划",
+        "按施工阶段写安全技术措施，覆盖临边洞口、高处作业、临时用电、机械吊装、消防和有限空间",
+        "明确安全交底、旁站、验收、监测预警和应急响应流程；文明施工覆盖扬尘、噪声、污水与固废",
+    ]),
+    (("施工进度", "工期保证", "进度计划", "关键节点"), [
+        "用WBS把总工期分解到单体、分部和关键工序，说明关键线路、里程碑节点及穿插条件",
+        "从组织、技术、资源（劳动力/材料/机械）、资金和外部协调五方面提出可检查的保证措施",
+        "设置进度动态对比、偏差分析与纠偏机制，考虑雨季、节假日及交叉作业影响",
+    ]),
+    (("机具", "机械设备", "仪器设备", "劳动力"), [
+        "设备选型依据工程规模、工期与施工方法，明确型号、数量、进场时间、维保与备用方案",
+        "仪器设备满足测量、试验检测与验收需要，注明检定/校准要求",
+        "劳动力按施工阶段峰值配置，说明工种搭配、进退场计划、实名制与技能培训",
+    ]),
+    (("特殊", "非常规", "专项方案"), [
+        "逐项列出本工程识别到的特殊工艺，按“准备→工艺参数→操作要点→质量验收→安全环保”展开",
+        "说明首件样板、技术论证/专家论证、过程监测与验收要点",
+    ]),
+]
 
 
 def points_for(title: str, chapter_no: str = ""):
@@ -221,13 +317,16 @@ def points_for(title: str, chapter_no: str = ""):
     if not pts:
         pts = list(KNOWLEDGE.get("chapter_hints", {}).get(chapter_no, [])) or \
               list(KNOWLEDGE.get("generic_points", []))
-    # 去重保序，最多 8 条
+    for _keys, _extra in _EXAMPLE_POINTS:
+        if any(k in title for k in _keys) or (chapter_no and chapter_no.isdigit() and False):
+            pts.extend(_extra)
+    # 去重保序，最多 10 条
     seen, out = set(), []
     for p in pts:
         if p not in seen:
             seen.add(p)
             out.append(p)
-        if len(out) >= 8:
+        if len(out) >= 10:
             break
     return out
 

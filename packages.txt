@@ -1,0 +1,4 @@
+libreoffice-writer
+libreoffice-core
+fonts-noto-cjk
+fonts-wqy-zenhei

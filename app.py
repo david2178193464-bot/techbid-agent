@@ -18,6 +18,8 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import pandas as pd
 import streamlit as st
 
+import core.analysis as analysis
+import core.boq as boq_mod
 import core.checker as checker
 import core.docx_export as docx_export
 import core.drawings as drawings
@@ -25,6 +27,8 @@ import core.gh_backup as gh_backup
 import core.kb as kb
 import core.llm as llm
 import core.parser as parser
+import core.pdf_check as pdf_check
+import core.profiles as profiles
 import core.reviewer as reviewer
 import core.storage as storage
 import core.tables as tables
@@ -253,7 +257,11 @@ def generic_schedule(days: int) -> list:
 
 
 def build_custom_project(parsed: dict, page_limit: int, rubric: list, meta: dict) -> dict:
-    outline = copy.deepcopy(parser.DEFAULT_OUTLINE)
+    _proj_type = boq_mod.detect_project_type(meta)
+    if _proj_type not in ("building", "epc", "other"):
+        outline = profiles.default_outline(_proj_type)
+    else:
+        outline = profiles.default_outline("building")
     for r in rubric:
         for ch_no in str(r.get("chapters", "")).replace("，", ",").split(","):
             for ch in outline:
@@ -290,6 +298,7 @@ def build_custom_project(parsed: dict, page_limit: int, rubric: list, meta: dict
         "outline": outline,
         "schedule": generic_schedule(days),
         "boq": None,
+        "project_type": _proj_type,
         "source_note": "自定义项目：招标要求由上传的招标文件自动识别，评分项由用户确认/编辑。",
     }
 
@@ -569,10 +578,24 @@ if pid == "custom" and custom is None:
     render_custom_setup()
     st.stop()
 project = custom if pid == "custom" else kb.get_project(pid)
+project = dict(project)
+project["project_type"] = boq_mod.detect_project_type(project)
 
 pid_key = project["id"]
 # 本地断点/成品快照/图纸缓存按“工作区__项目”隔离，避免同一容器内多人互相读到/覆盖对方正文
 STORE_PID = f"{WORKSPACE_ID}__{pid_key}"
+# 当前项目清单按 GB50300 做单位工程/分部归并（已有缓存自动补算）
+if project.get("boq"):
+    try:
+        project["boq"] = boq_mod.normalize_view(project["boq"], project)
+    except Exception:
+        pass
+# 章节/小节写作方向：本地按工作区+项目持久化，供手动编辑与 AI 自动生成
+try:
+    _dirs_loaded = storage.load_directions(STORE_PID)
+except Exception:
+    _dirs_loaded = {}
+project["wr_directions"] = _dirs_loaded
 if "sections" not in st.session_state:
     st.session_state["sections"] = {}
 if pid_key not in st.session_state["sections"]:
@@ -715,37 +738,89 @@ with t_boq:
         if up_boq is not None:
             with st.spinner("正在解析清单（按项目编码识别清单项）…"):
                 try:
-                    boq = cached_parse_boq(up_boq.getvalue())
+                    _raw_boq = cached_parse_boq(up_boq.getvalue())
+                    boq = boq_mod.classify_boq(_raw_boq, project)
                     st.session_state[f"boq_{pid_key}"] = boq
+                    project["boq"] = boq
+                    if pid == "custom" and st.session_state.get("custom_project") is not None:
+                        st.session_state["custom_project"]["boq"] = boq
                 except Exception as e:  # noqa
                     st.error(f"清单解析失败：{e}")
         elif st.session_state.get(f"boq_{pid_key}"):
             boq = st.session_state[f"boq_{pid_key}"]
+            project["boq"] = boq
 
     if boq:
+        boq = boq_mod.normalize_view(boq, project)
+        project["boq"] = boq
+        units = boq.get("units") or []
+        all_divs = [d for u in units for d in (u.get("divisions") or [])]
+        biggest = max(all_divs, key=lambda d: d.get("items", 0)) if all_divs else None
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("清单项总数", f"{boq['item_count']:,}")
-        c2.metric("单位工程数", len(boq["unit_projects"]))
-        c3.metric("单类最多项", boq["unit_projects"][0]["name"] if boq["unit_projects"] else "—")
-        c4.metric("最多项数", boq["unit_projects"][0]["items"] if boq["unit_projects"] else 0)
+        c1.metric("清单项总数", f"{int(boq.get('item_count') or 0):,}")
+        c2.metric("单位工程（单体/片区）", len(units))
+        c3.metric("分部工程数", sum(len(u.get("divisions") or []) for u in units))
+        c4.metric("项数最多分部", f"{biggest['name']}（{biggest['items']}项）" if biggest else "—")
+        if boq.get("classification_note"):
+            st.caption("📘 " + boq["classification_note"])
 
-        col_a, col_b = st.columns([1, 1.3])
+        # 按单位工程 → 分部工程归并后的主要工程量（保持稳定的分组顺序）
+        grouped = boq.get("grouped_top_items") or []
+        df_grouped = pd.DataFrame(grouped)
+        if not df_grouped.empty:
+            df_grouped = df_grouped[["unit_project", "division", "name", "unit", "qty"]].rename(
+                columns={"unit_project": "单位工程", "division": "分部工程", "name": "项目名称", "unit": "单位", "qty": "数量"})
+
+        col_a, col_b = st.columns([1, 1.35])
         with col_a:
-            st.markdown("##### 各单位工程清单项数")
-            dfu = pd.DataFrame(boq["unit_projects"]).rename(columns={"name": "单位工程", "items": "清单项数"})
-            st.dataframe(dfu, hide_index=True, width="stretch", height=320)
-            st.bar_chart(dfu.set_index("单位工程")["清单项数"].head(12))
+            st.markdown("##### 单位工程 → 分部工程清单项数")
+            hier_rows = []
+            for u in units:
+                for d in u.get("divisions") or []:
+                    hier_rows.append({"单位工程": u["name"], "分部工程": d["name"], "清单项数": d["items"],
+                                      "主要分项": "、".join((d.get("subitems") or [])[:3])})
+            df_hier = pd.DataFrame(hier_rows) if hier_rows else pd.DataFrame(columns=["单位工程", "分部工程", "清单项数", "主要分项"])
+            st.dataframe(df_hier, hide_index=True, width="stretch", height=300)
+            if not df_hier.empty:
+                _chart = df_hier.groupby("分部工程", as_index=False)["清单项数"].sum().sort_values("清单项数", ascending=False)
+                st.caption("各分部工程清单项数（跨单体合计）")
+                st.bar_chart(_chart.set_index("分部工程")["清单项数"].head(12))
+            for u in units:
+                with st.expander(f"🏢 {u['name']} — {u.get('items', 0)} 项 / {len(u.get('divisions') or [])} 个分部", expanded=False):
+                    du = pd.DataFrame([{"分部工程": d["name"], "清单项数": d["items"],
+                                        "主要分项": "、".join((d.get("subitems") or [])[:8])} for d in u.get("divisions") or []])
+                    st.dataframe(du, hide_index=True, width="stretch")
         with col_b:
-            st.markdown("##### 主要工程量（按数量排序）")
-            top = pd.DataFrame(boq["top_items"])[["unit_project", "name", "unit", "qty"]].rename(
-                columns={"unit_project": "单位工程", "name": "项目名称", "unit": "单位", "qty": "数量"})
-            st.dataframe(top.head(40), hide_index=True, width="stretch", height=360)
-            st.download_button("⬇️ 下载主要工程量 CSV", top.to_csv(index=False).encode("utf-8-sig"),
-                               file_name=f"{project['short']}_主要工程量.csv", mime="text/csv")
+            st.markdown("##### 主要工程量（按单位工程 → 分部工程归并，组内按数量降序）")
+            if not df_grouped.empty:
+                unit_names = [u["name"] for u in units]
+                if 1 <= len(unit_names) <= 8:
+                    _utabs = st.tabs([f"{i+1}. {nm}" for i, nm in enumerate(unit_names)])
+                    for _tab, u in zip(_utabs, units):
+                        with _tab:
+                            st.caption(f"{u['name']} 共 {u.get('items', 0)} 项清单，按分部工程归并；各分部内按数量从大到小排列。")
+                            _divs = u.get("divisions") or []
+                            if not _divs:
+                                st.info("该单位工程暂无分部工程量数据。")
+                            for d in _divs:
+                                st.markdown(f"**{d['name']}**（{d['items']}项）")
+                                tops = d.get("top_items") or []
+                                if tops:
+                                    _dfd = pd.DataFrame(tops).head(8)[["name", "unit", "qty"]].rename(
+                                        columns={"name": "项目名称", "unit": "单位", "qty": "数量"})
+                                    st.dataframe(_dfd, hide_index=True, width="stretch")
+                                else:
+                                    st.caption("主要分项：" + "、".join((d.get("subitems") or [])[:8]))
+                else:
+                    st.dataframe(df_grouped.head(100), hide_index=True, width="stretch", height=420)
+                st.download_button("⬇️ 下载归并后主要工程量 CSV", df_grouped.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"{project['short']}_主要工程量_按单体分部归并.csv", mime="text/csv")
+            else:
+                st.info("当前清单暂无可用工程量明细。")
         if boq.get("key_qty"):
-            st.markdown("##### 关键工程量汇总（按关键词粗聚合）")
-            st.dataframe(pd.DataFrame(list(boq["key_qty"].items()), columns=["类别", "合计"]), hide_index=True)
-        st.caption("说明：清单解析按 12 位项目编码识别清单项，名称/单位/数量为容错提取结果，用于正文写作与资源配置参考，不作为计价依据。")
+            with st.expander("关键工程量汇总（按关键词粗聚合）", expanded=False):
+                st.dataframe(pd.DataFrame(list(boq["key_qty"].items()), columns=["类别", "合计"]), hide_index=True)
+        st.caption("说明：清单解析按项目编码识别清单项，并按 GB50300-2013（房建）或对应行业专业口径归并为“单位工程（单体/片区）→分部工程→分项/清单项”。名称/单位/数量为容错提取结果，用于写作与资源配置参考，不作为计价依据。")
     else:
         if not project.get("boq") and "工程总承包" not in project.get("category", ""):
             st.caption("上传工程量清单 PDF 后，平台将按项目编码识别清单项、汇总各单位工程及主要工程量。")
@@ -886,6 +961,66 @@ with t_dwg:
     an = project.get("drawings") or storage.load_drawings(STORE_PID) or None
     cfg_d = get_api_cfg()
     llm_on_d = bool(cfg_d["api_key"] and cfg_d["base_url"] and cfg_d["model"])
+    if an and not project.get("drawings"):
+        project["drawings"] = an
+
+    # 图纸提炼结果：工程概况（总/分）、危大/超危大工程、非常规工艺
+    try:
+        _ov = analysis.build_overview(project, project.get("boq"))
+        with st.expander("🧭 工程概况提炼（招标文件 + 工程量清单 + 图纸融合：基本信息 / 总概况 / 具体工程概况）", expanded=True):
+            oc1, oc2 = st.columns([1, 1.25])
+            with oc1:
+                st.markdown("**（一）工程基本信息**")
+                if _ov.get("basic"):
+                    st.dataframe(pd.DataFrame(_ov["basic"], columns=["项目", "内容"]), hide_index=True, width="stretch")
+                else:
+                    st.caption("项目基本信息以招标文件为准。")
+            with oc2:
+                st.markdown("**（二）总概况**")
+                _ovr = _ov.get("overall") or {}
+                _basic_rows = [
+                    ("项目类型", _ovr.get("project_type", "")),
+                    ("建设规模", _ovr.get("scale", "")),
+                    ("单体/单位工程组成", _ovr.get("units", "")),
+                    ("专业构成", _ovr.get("disciplines", "")),
+                ]
+                if _ovr.get("design_params"):
+                    _basic_rows.append(("主要设计参数", "；".join(_ovr["design_params"][:6])))
+                if _ovr.get("special_processes"):
+                    _basic_rows.append(("非常规/特殊工艺", "、".join(_ovr["special_processes"])))
+                st.dataframe(pd.DataFrame(_basic_rows, columns=["项目", "内容"]), hide_index=True, width="stretch")
+            st.markdown("**（三）具体工程概况（按单体 → 分部工程）**")
+            if _ov.get("specific"):
+                for _sp in _ov["specific"]:
+                    with st.expander(f"{_sp['unit']}（{_sp.get('items', 0)} 项清单 / {len(_sp.get('divisions') or [])} 个分部）", expanded=len(_ov["specific"]) <= 3):
+                        _sp_rows = [{"分部工程": d["name"], "清单项数": d["items"],
+                                     "主要分项": "、".join((d.get("subitems") or [])[:6]),
+                                     "主要工程量": d.get("key_items", "")} for d in _sp.get("divisions") or []]
+                        st.dataframe(pd.DataFrame(_sp_rows), hide_index=True, width="stretch")
+            else:
+                st.caption("暂无清单明细，可按图纸与招标文件在正文中补充。")
+            st.caption("该结构化概况已在生成“工程概况”小节时自动注入提示词，按“工程基本信息 → 总概况 → 具体工程概况”组织正文。")
+        _hz = _ov.get("hazards") or []
+        with st.expander(f"🚧 危大工程 / 超危大工程识别（{len(_hz)} 项，按住建部令第37号、建办质〔2018〕31号）", expanded=False):
+            if _hz:
+                st.dataframe(pd.DataFrame([{"类别": h["level"], "工程名称": h["name"], "所在部位": h["part"],
+                                            "判定条件/规模": h["trigger"], "主要管控要点": h["control"]} for h in _hz]),
+                             hide_index=True, width="stretch")
+                st.caption("说明：图纸/清单未给出具体深度、高度时按常见分部分项预控并提示复核；超危大工程须编制专项施工方案并组织专家论证（不少于5名专家）。上述清单会自动进入“危大工程安全管理措施”正文提示词和附表。")
+            else:
+                st.caption("暂未识别到危大工程（可上传施工图或完善工程规模后复核）。")
+        _spp = _ov.get("special_processes") or []
+        with st.expander(f"🧪 非常规工艺 / 特殊做法识别（{len(_spp)} 项）", expanded=False):
+            if _spp:
+                st.dataframe(pd.DataFrame([{"工艺/做法": s["name"], "所属专业": s["discipline"],
+                                            "识别依据": "、".join(s.get("keywords", [])[:4]),
+                                            "现有目录是否已覆盖": "是" if s.get("covered") else "否（写作时单独展开）"} for s in _spp]),
+                             hide_index=True, width="stretch")
+                st.caption("特殊工艺已在生成施工方案类小节时注入提示词；若现有目录未覆盖，请在②施工方案章节的写作方向中要求单列，或自动展开为独立条目。")
+            else:
+                st.caption("暂未识别到明显的非常规工艺。")
+    except Exception as e:  # noqa
+        st.caption(f"工程概况/危大/特殊工艺识别暂不可用：{str(e)[:120]}")
 
     if an:
         sheets = an.get("sheets") or []
@@ -966,8 +1101,8 @@ with t_dwg:
 # ④ 目录与页数
 # --------------------------------------------------------------------------- #
 with t_plan:
-    st.markdown("#### 按评分分值权重分配目录与页数")
-    c1, c2, c3 = st.columns([1.1, 1, 1.4])
+    st.markdown("#### 按评分分值分配页数，按经验权重安排章内篇幅与节数")
+    c1, c2, c3 = st.columns([1.1, 1, 1.5])
     with c1:
         page_limit = st.number_input("技术标页数上限（页）" if PAGE_LIMITED else "规划页数（明标不限页数，默认建议值）",
                                      min_value=20, max_value=500,
@@ -975,37 +1110,138 @@ with t_plan:
     with c2:
         st.metric("分配后总页数", f"{fmt_pages(page_limit)} 页")
     with c3:
-        st.caption(("分配口径：一级章节按评分分值占比分配；同一章内各小节平均分配。每页按约 780 字折算"
-                    "（宋体四号、固定行距 30 磅、A4 页边距 2.5/2cm 的排版条件）。") if DARK else
-                   ("分配口径：一级章节按施工组织设计评分分值占比分配（附表章预留 1 分权重）；同一章内各小节平均分配。"
-                    "明标不限页数，此处为规划篇幅，可自行调大调小；每页按约 780 字估算。"))
+        st.caption(("分配口径：一级章节按评分分值占比分配页数与目标字数（每页约780字）；章内各小节按经验权重分配页数"
+                    "（工程概况、主要施工方案、危大工程等核心小节加权，附表类减权）；节数按常见中标技术标经验给出建议值，不以分值机械均分。")
+                   if DARK else
+                   ("分配口径：一级章节按施工组织设计评分分值占比分配（附表章预留1分权重）；章内小节按经验权重分配篇幅，"
+                    "并给出经验建议节数；明标不限页数，此处为规划篇幅，可自行调大调小；每页按约780字估算。"))
 
     plan = kb.build_plan(project, page_limit=page_limit)
+    plan["page_limit"] = int(page_limit)
+    plan["page_limited"] = bool(PAGE_LIMITED)
     st.session_state[f"plan_{pid_key}"] = plan
+    _ptype_now = project.get("project_type") or boq_mod.detect_project_type(project)
+    st.caption(f"项目类型识别：**{boq_mod.TYPE_LABEL.get(_ptype_now, _ptype_now)}**。"
+               f"配页与目录已按该类型适配；章节页数合计严格等于总页数，字数按每页约780字折算。")
 
     rows = []
+    _score_sum = sum(c['score'] for c in plan['chapters']) or 1
     for ch in plan["chapters"]:
         rows.append({"章节": ch["no"], "章节名称": ch["title"], "分值": ch["score"],
-                     "分值占比": f"{ch['score'] / max(1, sum(c['score'] for c in plan['chapters'])) * 100:.1f}%",
-                     "分配页数": fmt_pages(ch["pages"]), "目标字数": f"{ch['chars']:,}", "小节数": len(ch["units"])})
+                     "分值占比": f"{ch['score'] / _score_sum * 100:.1f}%",
+                     "分配页数": fmt_pages(ch["pages"]), "目标字数": f"{ch['chars']:,}",
+                     "实际节数": len(ch["units"]), "经验建议节数": ch.get("recommended_sections", "—")})
     dfp = pd.DataFrame(rows)
     st.dataframe(dfp, hide_index=True, width="stretch")
+    st.caption("说明：页数/字数由评分分值决定；章内节数参考同类中标技术标经验（方案类章节建议 8～14 节、管理类 6～9 节），"
+               "实际目录以现有小节为准；可在下方逐章填写或让 AI 生成本章针对性写作方向，用于解决通用套话、突出本项目特点。")
 
-    st.markdown("##### 章节目录与二级小节（含写作要点）")
+    # 一键 AI 自动生成全部章节写作方向
+    cfg_plan = get_api_cfg()
+    _llm_plan_on = bool(cfg_plan["api_key"] and cfg_plan["base_url"] and cfg_plan["model"])
+    _dirs = project.setdefault("wr_directions", {})
+    if not isinstance(_dirs, dict):
+        _dirs = {}
+        project["wr_directions"] = _dirs
+
+    def _save_dir(key: str, val: str):
+        val = (val or "").strip()
+        if val:
+            _dirs[key] = val
+        else:
+            _dirs.pop(key, None)
+        project["wr_directions"] = _dirs
+        try:
+            storage.save_directions(STORE_PID, _dirs)
+        except Exception:
+            pass
+
+    _all_auto = st.button("✨ 一键自动生成全部章节写作方向（调用大模型6次，生成后可再手动修改）",
+                          disabled=not _llm_plan_on, key=f"auto_dir_all_{pid_key}")
+    if not _llm_plan_on:
+        st.caption("未配置大模型接口：仍可手动填写写作方向；配置接口后可点“AI 自动生成本章写作方向”。")
+    if _all_auto:
+        _ok_n = 0
+        with st.status("正在结合项目概况、图纸、清单与评分标准生成各章针对性写作方向…", expanded=True) as _st_auto:
+            for _ch in plan["chapters"]:
+                try:
+                    _st_auto.write(f"正在生成第 {_ch['no']} 章：{_ch['title']} …")
+                    _new_dir = writer.auto_chapter_directions(project, _ch, cfg_plan, boq=project.get("boq"))
+                    if _new_dir.strip():
+                        _save_dir(f"ch_{_ch['no']}", _new_dir)
+                        st.session_state[f"dir_ch_{STORE_PID}_{_ch['no']}"] = _new_dir
+                        _ok_n += 1
+                except Exception as _e:  # noqa
+                    _st_auto.write(f"第 {_ch['no']} 章生成失败：{str(_e)[:160]}")
+            _st_auto.update(label=f"已生成 {_ok_n}/{len(plan['chapters'])} 章写作方向，可继续手动修改。",
+                            state="complete" if _ok_n else "error")
+        st.rerun()
+
+    st.markdown("##### 章节目录、二级小节与针对性写作方向")
     for ch in plan["chapters"]:
-        with st.expander(f"{ch['no']} {ch['title']} — {ch['score']:g} 分 / {fmt_pages(ch['pages'])} 页 / {ch['chars']:,} 字", expanded=False):
+        with st.expander(f"{ch['no']} {ch['title']} — {ch['score']:g} 分 / {fmt_pages(ch['pages'])} 页 / {ch['chars']:,} 字 / {len(ch['units'])} 节（建议 {ch.get('recommended_sections', '—')} 节）", expanded=False):
             st.caption("评分标准：" + next((r["criteria"] for r in project.get("rubric", [])
                                          if str(ch["no"]) in [str(x) for x in r.get("chapters", [])]), "—"))
             ur = []
             for u in ch["units"]:
                 ur.append({"编号": u["num"], "小节标题": u["title"], "页数": fmt_pages(u["pages"]),
-                           "目标字数": f"{u['chars']:,}", "建议子结构": "；".join(u.get("hint", [])[:5]),
+                           "目标字数": f"{u['chars']:,}", "经验权重": u.get("weight", 1.0),
+                           "建议子结构": "；".join(u.get("hint", [])[:5]),
                            "写作要点数": len(u["points"])})
             st.dataframe(pd.DataFrame(ur), hide_index=True, width="stretch")
+
+            st.markdown("**✍️ 本章写作方向与针对性要求（可手动填写，也可 AI 自动生成）**")
+            _ch_key = f"dir_ch_{STORE_PID}_{ch['no']}"
+            _ch_saved = _dirs.get(f"ch_{ch['no']}", "")
+            if _ch_key not in st.session_state:
+                st.session_state[_ch_key] = _ch_saved
+            _ch_val = st.text_area(
+                "本章写作方向（评委关注点、必须结合本单体的内容、易失分点等）",
+                key=_ch_key, height=100,
+                placeholder="例如：结合215#、216#两栋学生宿舍分别说明；主体结构突出装配式与阻尼器；质量措施按GB50300分部逐项展开……")
+            if (_ch_val or "").strip() != (_dirs.get(f"ch_{ch['no']}", "") or "").strip():
+                _save_dir(f"ch_{ch['no']}", _ch_val)
+            _ac1, _ac2 = st.columns([0.34, 0.66])
+            if _ac1.button("🤖 AI 自动生成本章写作方向", key=f"auto_dir_ch_{pid_key}_{ch['no']}",
+                           disabled=not _llm_plan_on, width="stretch"):
+                with st.spinner(f"正在生成第 {ch['no']} 章写作方向…"):
+                    try:
+                        _new_dir = writer.auto_chapter_directions(project, ch, cfg_plan, boq=project.get("boq"))
+                        _save_dir(f"ch_{ch['no']}", _new_dir)
+                        st.session_state[_ch_key] = _new_dir
+                        st.success("已生成并保存本章写作方向，可继续手动修改。")
+                        st.rerun()
+                    except Exception as _e:  # noqa
+                        st.error(f"AI 生成失败：{str(_e)[:200]}")
+            _ac2.caption("写作方向会自动注入本章所有小节的正文提示词；手改后即时保存到当前工作区。")
+
+            _sel_key = f"dir_usel_{STORE_PID}_{ch['no']}"
+            _opts = ["（整章通用，不单独指定小节）"] + [f"{u['num']} {u['title']}" for u in ch["units"]]
+            _sel = st.selectbox("如需对某一小节单独补充针对性要求，请选择小节：", _opts, key=_sel_key)
+            if _sel != _opts[0]:
+                _idx = _opts.index(_sel) - 1
+                _u_sel = ch["units"][_idx]
+                _u_key = f"dir_u_{STORE_PID}_{_u_sel['id']}"
+                _u_saved = _dirs.get(f"u_{_u_sel['id']}", "")
+                if _u_key not in st.session_state:
+                    st.session_state[_u_key] = _u_saved
+                _u_val = st.text_area(f"「{_sel}」针对性写作要求（本节必须写到的内容）",
+                                      key=_u_key, height=80,
+                                      placeholder="例如：结合本单体清单写出钢筋、混凝土、模板工程量；补充阻尼器安装工艺与验收标准……")
+                if (_u_val or "").strip() != (_dirs.get(f"u_{_u_sel['id']}", "") or "").strip():
+                    _save_dir(f"u_{_u_sel['id']}", _u_val)
+                # 同时同步到 unit 字典，确保本轮生成立即带上
+                for _uu in ch["units"]:
+                    if _uu.get("id") == _u_sel["id"]:
+                        _uu["direction"] = (_u_val or "").strip()
 
     st.download_button("⬇️ 下载目录与页数分配 CSV",
                        dfp.to_csv(index=False).encode("utf-8-sig"),
                        file_name=f"{project['short']}_目录与页数分配.csv", mime="text/csv")
+    if any(_dirs.values()):
+        _dir_export = "\n\n".join(f"[{k}]\n{v}" for k, v in _dirs.items())
+        st.download_button("⬇️ 下载章节写作方向 txt", _dir_export.encode("utf-8"),
+                           file_name=f"{project['short']}_章节写作方向.txt", mime="text/plain")
 
 # --------------------------------------------------------------------------- #
 # ⑤ 正文生成（逐节生成 + 断点续跑）
@@ -1719,7 +1955,7 @@ with t_check:
         st.rerun()
 
     def _run_export():
-        """完整性预检 → 自动补缺 → 生成 Word → 审标修正 → 复检通过才清理缓存。"""
+        """完整性预检 → 自动补缺 → 生成 Word → 审标 → 转 PDF 核对页数（最多3轮压缩重转）→ 通过才清理缓存。"""
         st.session_state.pop(export_pending_note_key, None)
         try:
             _diag, filled_now = _merge_all_sources()
@@ -1737,20 +1973,35 @@ with t_check:
                     "请先在左侧配置大模型接口后重试（会自动补全缺失小节），或在「⑤ 已保存正文管理」上传包含正文的 JSON 备份恢复。")
                 st.rerun()
                 return
-            data = docx_export.build_docx(project, plan, sections, include_tables=True)
-            if not data:
+            with st.status("正在生成 Word、自动审标，并转 PDF 核对页数（最多 3 次，超限自动压缩重转）…", expanded=True) as _pc_status:
+                def _pc_cb(msg):
+                    try:
+                        _pc_status.write(msg)
+                    except Exception:
+                        pass
+                _pc_res = pdf_check.export_with_page_check(
+                    project, plan, sections, cfg,
+                    docx_export.build_docx, reviewer.audit_and_fix,
+                    max_attempts=3, progress_cb=_pc_cb)
+                _pc_status.update(label=_pc_res.get("message") or "导出流程完成",
+                                  state="complete" if _pc_res.get("ok") else "error")
+            fixed_data = _pc_res.get("docx") or b""
+            if not fixed_data:
                 raise RuntimeError("生成的 Word 文件为空")
-            audit_report = None
-            fixed_data = data
-            try:
-                fixed_data, audit_report = reviewer.audit_and_fix(
-                    data, project, is_dark=DARK, page_limit=plan["page_limit"])
-            except Exception as ae:  # noqa
-                st.session_state[f"export_audit_warn_{pid_key}"] = "自动审标修正未完成，已保留原始合规导出文件：" + str(ae)[:160]
+            pdf_bytes = _pc_res.get("pdf")
+            audit_report = _pc_res.get("report") or None
+            _pc_info = {"message": _pc_res.get("message", ""), "attempts": _pc_res.get("attempts", []),
+                        "ok": bool(_pc_res.get("ok")), "manual": bool(_pc_res.get("manual")),
+                        "pages": _pc_res.get("pages"), "page_limit": _pc_res.get("page_limit")}
+            st.session_state[f"page_check_{pid_key}"] = _pc_info
+            if pdf_bytes:
+                st.session_state[f"pdf_{pid_key}"] = pdf_bytes
+            else:
+                st.session_state.pop(f"pdf_{pid_key}", None)
             after_results = (audit_report["after"] if audit_report
                              else checker.check_docx(fixed_data, page_limit=plan["page_limit"], is_dark=DARK))
             after_sum = checker.summarize(after_results)
-            # AI 自动排查：若复检仍有不通过项，再自动修正一轮（最多一次额外重试）
+            # 若审计复检仍有不通过项，再做一轮自动修正（尽量不改页数）
             if int(after_sum.get("fail", 0) or 0) > 0:
                 try:
                     fixed2, report2 = reviewer.audit_and_fix(
@@ -1760,13 +2011,27 @@ with t_check:
                         fixed_data, audit_report = fixed2, report2
                         after_results = report2["after"]
                         after_sum = sum2
+                        _pc_info["post_audit_refixed"] = True
                 except Exception:
                     pass
+            # 页面校验未通过 / 无法转 PDF：保留 Word 与全部缓存，交人工
+            if not _pc_res.get("ok"):
+                st.session_state[f"docx_{pid_key}"] = fixed_data
+                st.session_state[f"docx_check_{pid_key}"] = after_results
+                if audit_report:
+                    st.session_state[audit_key] = audit_report
+                else:
+                    st.session_state.pop(audit_key, None)
+                st.session_state[export_pending_key] = False
+                st.session_state[export_pending_note_key] = (
+                    "⚠️ " + str(_pc_res.get("message") or "页数校验未通过，已交人工处理")
+                    + " 已保留全部正文缓存与本地成品快照，未删除；可下载当前 Word/PDF 人工检查。")
+                st.rerun()
+                return
             _fail_n = int(after_sum.get("fail", 0) or 0)
             _content_bad = any(r.get("item") == "内容完整性" and r.get("status") != "pass"
                                for r in after_results)
             if _fail_n > 0 or _content_bad:
-                # Word 复检报错：保留全部缓存与成品快照，绝对不清理；把问题报告留给用户查看
                 st.session_state[f"docx_{pid_key}"] = fixed_data
                 st.session_state[f"docx_check_{pid_key}"] = after_results
                 if audit_report:
@@ -1796,12 +2061,13 @@ with t_check:
             st.session_state[export_pending_key] = False
             st.session_state.pop(export_pending_note_key, None)
             _fixed_n = audit_report["fixed_count"] if audit_report else 0
+            _page_note = ("；" + _pc_res.get("message", "")) if _pc_res.get("message") else ""
             if clean_after_export:
                 _clean_res = cleanup_project_cache(pid_key, gh_cfg if gh_enabled else None,
                                                    drop_session=False, workspace_id=WORKSPACE_ID)
                 st.session_state[queue_key] = []
                 st.session_state[target_key] = []
-                _note = f"✅ 已生成完整技术标 Word（全部 {total_u} 节齐全），自动审标修正 {_fixed_n} 项，并清理本地 {filled_now} 个分节断点缓存"
+                _note = f"✅ 已生成完整技术标 Word（全部 {total_u} 节齐全），自动审标修正 {_fixed_n} 项{_page_note}；已清理本地 {filled_now} 个分节断点缓存"
                 if gh_enabled:
                     _note += ("、已删除云端断点文件" if not _clean_res.get("note") else
                               "、云端断点清理未完成（" + str(_clean_res.get("note"))[:120] + "）")
@@ -1809,7 +2075,7 @@ with t_check:
                 st.session_state[f"export_clean_note_{pid_key}"] = _note
             else:
                 st.session_state[f"export_clean_note_{pid_key}"] = (
-                    f"✅ 已生成完整技术标 Word（全部 {total_u} 节齐全）并完成审标自动修正 {_fixed_n} 项；本次未清理分节缓存。")
+                    f"✅ 已生成完整技术标 Word（全部 {total_u} 节齐全）并完成审标自动修正 {_fixed_n} 项{_page_note}；本次未清理分节缓存。")
             st.rerun()
         except BaseException as e:
             # 让 Streamlit 的 rerun/stop 控制流继续向上传递，仅捕获真正的业务/程序错误
@@ -1843,10 +2109,26 @@ with t_check:
             st.rerun()
 
     docx_bytes = st.session_state.get(f"docx_{pid_key}")
+    pdf_bytes = st.session_state.get(f"pdf_{pid_key}")
     if docx_bytes:
         c_ex2.download_button(dl_label, docx_bytes, file_name=dl_name,
                               mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                               width="stretch")
+    if pdf_bytes:
+        _pdf_name = re.sub(r"\.docx$", "", dl_name, flags=re.I) + ".pdf"
+        _pc_pages = (st.session_state.get(f"page_check_{pid_key}") or {}).get("pages") or "—"
+        c_ex2.download_button(f"⬇️ 下载页数校验 PDF（{_pc_pages}页）",
+                              pdf_bytes, file_name=_pdf_name, mime="application/pdf", width="stretch")
+    if st.session_state.get(f"page_check_{pid_key}"):
+        _pci = st.session_state[f"page_check_{pid_key}"]
+        with st.expander("📄 PDF 页数校验记录（最多自动压缩重转 3 次）", expanded=not _pci.get("ok", True)):
+            st.caption(str(_pci.get("message") or ""))
+            if _pci.get("attempts"):
+                st.dataframe(pd.DataFrame([{"轮次": a.get("attempt"), "实际页数": a.get("pages") or "—",
+                                            "页数上限": a.get("limit") or "—", "正文字数": a.get("chars"),
+                                            "结果": a.get("status"), "说明": a.get("error", "")}
+                                           for a in _pci["attempts"]]), hide_index=True, width="stretch")
+            st.caption("说明：Word 转 PDF 结果受字体、分页与表格影响，最终页数以实际打开 PDF 为准；若转换组件不可用或 3 次压缩后仍超页，系统会保留缓存并交人工处理，不删除已生成正文。")
 
     if docx_bytes and st.session_state.get(audit_key):
         render_audit_report(st.session_state[audit_key], "导出 Word 审标与自动修正结果")
@@ -1957,4 +2239,4 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.13 · 多人协作防冲突升级：每个浏览器自动分配独立云端工作区编号（写入网址 ?ws=...，支持复制编号切换恢复），本地断点/成品快照/图纸缓存与云端断点均按“工作区 + 项目”隔离，多人同时打开同一项目也互不覆盖；上传前校验云端文件 SHA + 时间戳双重乐观锁，检测到其他标签页或设备已更新则拒绝旧版本覆盖并提示先拉取；清理缓存只清当前工作区，不误删他人数据；保留 v1.12 自动云恢复、v1.11 跨标签页进度条/导出缺节自动补全/失败保留缓存、v1.10 专用私有备份仓库、v1.9 多重快照恢复、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.14 · 清单层级与图纸研判升级：按 GB50300-2013 区分单位/分部/分项并支持多单体拆分、非房建专业归并；工程概况融合招标/清单/图纸并自动提示参数冲突；危大/超危大与特殊工艺识别注入写作；章/节可手填或 AI 生成针对性写作方向；配页按分值、节数按经验；导出 Word 后自动转 PDF 核对页数，超限压缩重转最多 3 次，未通过保留全部缓存与 Word/PDF 交人工；完整保留 v1.13 工作区隔离与乐观锁、v1.12 自动云恢复、v1.11 进度条/导出补缺/失败保缓存、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
