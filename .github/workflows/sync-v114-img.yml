@@ -1,0 +1,38 @@
+name: sync-v114-img
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-v114-img.yml'
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+      - name: Download screenshots
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request
+          files = {
+            'prototypes/01_清单_方案A.png': 'https://aka.doubaocdn.com/s/80VhRUspK8',
+            'prototypes/02_清单_方案B.png': 'https://aka.doubaocdn.com/s/nVyP2TIAMt',
+            'prototypes/03_方向_方案A.png': 'https://aka.doubaocdn.com/s/P6vZVGT9UL',
+            'prototypes/04_方向_方案B.png': 'https://aka.doubaocdn.com/s/gbUcRYlGnK',
+          }
+          for path, url in files.items():
+              req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+              data = urllib.request.urlopen(req, timeout=120).read()
+              open(path, 'wb').write(data)
+              print(path, len(data))
+          PY
+      - name: Commit and push
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add prototypes
+          git commit -m 'chore: 更新 v1.14 原型截图（按模块裁剪）'
+          git push origin HEAD:main
