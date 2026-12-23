@@ -20,6 +20,7 @@ import streamlit as st
 
 import core.analysis as analysis
 import core.boq as boq_mod
+import core.case_db as case_db
 import core.checker as checker
 import core.docx_export as docx_export
 import core.drawings as drawings
@@ -67,9 +68,39 @@ WORKSPACE_ID = _init_workspace_id()
 def _gh_sha_state_key(path: str) -> str:
     return "gh_file_sha_" + re.sub(r"[^a-zA-Z0-9]", "_", str(path or ""))
 
-# 界面中文化：替换 Streamlit 文件上传组件的内置英文文案（Upload / Drag and drop / per file）
+# 界面视觉：参考 v1.14 原型（深海蓝渐变页头 + 浅灰底 + 白色圆角卡片 + 分段式标签）
+WRITING_STYLE_TEMPS = llm.WRITING_STYLE_TEMPS
 st.markdown("""
 <style>
+.stApp { background: #f3f5f8; }
+[data-testid="stHeader"] { background: rgba(243,245,248,.86); backdrop-filter: blur(8px); }
+[data-testid="stSidebar"] { background: #ffffff; border-right: 1px solid #e3e8ef; }
+[data-testid="stSidebar"] > div:first-child { padding-top: 1.1rem; }
+.main .block-container { padding-top: 1.35rem; padding-bottom: 4rem; max-width: 1420px; }
+h1, h2, h3, h4 { color: #1d2733; letter-spacing: .2px; }
+.tb-hero { background: linear-gradient(120deg, #113a5c 0%, #1769aa 62%, #2187c9 100%); border-radius: 16px; padding: 22px 26px 20px; color: #fff; margin: 0 0 16px 0; box-shadow: 0 6px 22px rgba(17,58,92,.18); }
+.tb-hero-kicker { font-size: 11px; letter-spacing: 1.6px; opacity: .78; font-weight: 700; margin-bottom: 5px; }
+.tb-hero h1 { margin: 0 0 5px; padding: 0; font-size: 25px; color: #fff; font-weight: 750; letter-spacing: .5px; }
+.tb-hero p { margin: 0; font-size: 13px; opacity: .92; }
+.tb-pill { display: inline-block; margin: 11px 7px 0 0; padding: 4px 11px; border-radius: 999px; background: rgba(255,255,255,.16); font-size: 11.5px; color: #fff; white-space: nowrap; }
+.tb-wb-title { font-size: 17px; font-weight: 750; color: #1d2733; margin: 6px 0 2px; }
+.tb-wb-sub { font-size: 12.5px; color: #617083; margin-bottom: 10px; }
+[data-testid="stTabs"] [data-baseweb="tab-list"] { gap: 5px; background: #e9eef4; padding: 5px; border-radius: 12px; overflow-x: auto; }
+[data-testid="stTabs"] [data-baseweb="tab"] { border-radius: 9px; padding: 8px 13px; height: auto; background: transparent; color: #536273; font-weight: 600; font-size: 13px; }
+[data-testid="stTabs"] [aria-selected="true"] { background: #fff !important; color: #1769aa !important; box-shadow: 0 1px 5px rgba(25,45,70,.12); }
+[data-testid="stTabs"] [data-baseweb="tab-highlight"] { display: none; }
+[data-testid="stExpander"] details { border: 1px solid #e3e8ef; border-radius: 12px; background: #fff; box-shadow: 0 2px 10px rgba(25,45,70,.035); }
+[data-testid="stExpander"] summary { font-weight: 600; }
+[data-testid="stMetric"] { background: #fff; border: 1px solid #e3e8ef; border-radius: 10px; padding: 11px 14px; box-shadow: 0 1px 6px rgba(25,45,70,.03); }
+div[data-testid="stVerticalBlockBorderWrapper"] { background: #fff; border: 1px solid #e3e8ef; border-radius: 13px; box-shadow: 0 2px 12px rgba(25,45,70,.045); }
+.stButton > button, .stDownloadButton > button { border-radius: 8px; border: 1px solid #b9d4ea; background: #f0f7fd; color: #115b92; font-weight: 600; }
+.stButton > button:hover, .stDownloadButton > button:hover { border-color: #1769aa; color: #0d4c7e; background: #e8f3fc; }
+.stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] { background: #1769aa; color: #fff; border-color: #1769aa; }
+.stButton > button[kind="primary"]:hover, .stDownloadButton > button[kind="primary"]:hover { background: #125a94; color: #fff; }
+[data-baseweb="input"] > div, [data-baseweb="textarea"] > div, [data-baseweb="select"] > div { border-radius: 8px; }
+[data-testid="stFileUploaderDropzone"] { border-radius: 10px; background: #fbfcfe; border: 1px dashed #b9cee1; }
+[data-testid="stDataFrame"] { border: 1px solid #e3e8ef; border-radius: 10px; overflow: hidden; background: #fff; }
+[data-testid="stAlert"] { border-radius: 10px; }
 [data-testid="stFileUploaderDropzoneInstructions"] > div { display: none !important; }
 [data-testid="stFileUploaderDropzoneInstructions"]::after {
     content: "将文件拖拽到此处，或点击右侧“选择文件”按钮";
@@ -78,6 +109,8 @@ st.markdown("""
     line-height: 1.5;
 }
 [data-testid="stFileUploaderDropzone"] button { font-size: 0 !important; }
+[data-testid="stFileUploaderDropzone"] button p,
+[data-testid="stFileUploaderDropzone"] button [data-testid="stMarkdownContainer"] { display: none !important; }
 [data-testid="stFileUploaderDropzone"] button::after {
     content: "选择文件";
     font-size: 0.875rem !important;
@@ -314,7 +347,8 @@ def get_api_cfg():
         "tier_enabled": bool(st.session_state.get("tier_enabled", True)),
         "workers": int(st.session_state.get("gen_workers", 3)),
         "api_key": st.session_state.get("api_key", ""),
-        "temperature": float(st.session_state.get("temperature", 0.6)),
+        "temperature": llm.style_temperature(st.session_state.get("writing_style"),
+                                              float(st.session_state.get("temperature", 0.05))),
     }
 
 
@@ -363,8 +397,93 @@ def render_audit_report(audit: dict, title: str = "审标与自动修正结果")
     render_check_results(audit["after"])
 
 
+def render_case_digest(case: dict):
+    """展示单个已入库案例的 AI 消化结果。"""
+    d = case.get("digest") or {}
+    ptype = case.get("project_type") or d.get("project_type") or "other"
+    st.markdown(f"#### {case.get('title', '未命名案例')}")
+    try:
+        _ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(case.get("updated_at") or 0)))
+    except Exception:
+        _ts = "—"
+    st.caption(f"{case.get('case_type') or '案例资料'} ｜ {case_db.PROJECT_TYPES.get(ptype, '其他/通用')} ｜ "
+               f"原文约 {int(case.get('raw_chars') or 0):,} 字 ｜ 文件：{case.get('source_files') or '—'} ｜ 更新：{_ts}")
+    if d.get("parse_error"):
+        st.warning("AI 返回格式未完全解析：" + str(d.get("parse_error")) + "（已保留原文摘要，可重新消化）")
+    if d.get("summary"):
+        st.markdown("**案例摘要**")
+        st.write(d.get("summary"))
+    _ct = st.tabs(["招标要求与评分", "目录结构", "高分写法", "可复用要点", "危大与特殊工艺", "平台优化建议"])
+    with _ct[0]:
+        reqs = d.get("tender_requirements") or []
+        if reqs:
+            st.markdown("**招标硬性要求**")
+            for x in reqs:
+                st.markdown("- " + str(x))
+        else:
+            st.caption("未提炼到招标硬性要求（若上传的是中标技术标，可忽略此项）。")
+        scoring = d.get("scoring") or []
+        if scoring:
+            st.markdown("**评分办法**")
+            st.dataframe(pd.DataFrame([{"评分项": x.get("item", ""), "分值": x.get("score", ""),
+                                        "评分标准": x.get("criteria", "")} for x in scoring]),
+                         hide_index=True, width="stretch")
+    with _ct[1]:
+        outline = d.get("outline") or []
+        if outline:
+            for ch in outline:
+                secs = ch.get("sections") or []
+                st.markdown(f"**{ch.get('chapter', '')}**")
+                if secs:
+                    st.write("；".join(str(x) for x in secs[:30]))
+        else:
+            st.caption("未提炼到章节目录。")
+    with _ct[2]:
+        hl = d.get("highlights") or []
+        if hl:
+            for x in hl:
+                st.markdown("- " + str(x))
+        else:
+            st.caption("未提炼到高分写法。")
+    with _ct[3]:
+        pts = d.get("reusable_points") or []
+        if pts:
+            st.caption("这些要点已进入案例库，后续生成同类型标书正文或 AI 章节方向时会按关键词自动匹配并注入提示词。")
+            st.dataframe(pd.DataFrame([{"匹配关键词": "、".join(rp.get("keywords") or []) or "（通用）",
+                                        "可复用写作要点": rp.get("point", "")} for rp in pts]),
+                         hide_index=True, width="stretch")
+        else:
+            st.caption("未提炼到可复用写作要点。")
+    with _ct[4]:
+        hz = d.get("hazards_special") or []
+        if hz:
+            for x in hz:
+                st.markdown("- " + str(x))
+        else:
+            st.caption("未提炼到危大工程或特殊工艺。")
+    with _ct[5]:
+        sug = d.get("optimization_suggestions") or []
+        if sug:
+            for x in sug:
+                st.markdown("- " + str(x))
+            st.caption("说明：可复用要点已自动注入写作提示词；以上平台级优化建议会保留在案例库中供后续迭代参考。")
+        else:
+            st.caption("未生成平台优化建议。")
+    if case.get("raw_excerpt"):
+        with st.expander("查看原文节选（前 6000 字，便于核对 AI 是否提炼准确）"):
+            st.text(case.get("raw_excerpt"))
+
+
 def render_custom_setup():
     """自定义项目：上传招标文件并确认关键信息。"""
+    st.markdown("""
+<div class="tb-hero">
+  <div class="tb-hero-kicker">TECHBID AGENT · 技术标智能编制</div>
+  <h1>技术标智能编制平台</h1>
+  <p>从招标文件、清单、施工图到合规 Word 的全流程助手：写得更全、更准、更快。</p>
+  <span class="tb-pill">上传招标文件</span><span class="tb-pill">自动识别评分与页数</span><span class="tb-pill">生成完整技术标</span>
+</div>
+""", unsafe_allow_html=True)
     st.markdown("### 自定义项目 · 上传招标文件")
     st.caption("上传招标文件后，平台自动识别页数限制、暗标要求与项目基本信息；评分项与项目信息可在下方确认、修改。")
     up = st.file_uploader("招标文件（PDF / DOCX / TXT）", type=["pdf", "docx", "txt", "md"], key="tender_up")
@@ -464,7 +583,9 @@ with st.sidebar:
         st.text_input("主模型名称 / 接入点编号", value=d["model"], key=f"model_{prov}")
         st.text_input("接口密钥", type="password", key="api_key",
                       help="仅保存在当前浏览器会话中，不会写入仓库或服务器。")
-        st.slider("生成温度（数值越低越严谨）", 0.0, 1.0, 0.6, 0.05, key="temperature")
+        st.radio("写作风格", list(WRITING_STYLE_TEMPS.keys()), key="writing_style",
+                 help="用大白话选风格即可，不需要记数字：稳重严谨＝用词稳、少跑题，适合暗标和施工方案；灵活发散＝表达更多样。")
+        st.caption("稳重严谨：推荐大多数技术标使用；均衡自然：兼顾稳定与变化；灵活发散：适合需要拓宽思路时。")
         tier_on_ui = st.checkbox("启用模型分层提速（同一密钥，通用章节改用轻量模型）",
                                  value=True, key="tier_enabled",
                                  help="核心方案/技术/措施类章节仍用主模型；通用管理类章节改用下面的轻量模型。"
@@ -651,8 +772,16 @@ if gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"] and not st.session_state.
         st.session_state[f"gh_err_{pid_key}"] = str(e)
 
 # --------------------------------------------------------------------------- #
-# 顶部项目头部
+# 顶部项目头部（原型风格页头）
 # --------------------------------------------------------------------------- #
+st.markdown("""
+<div class="tb-hero">
+  <div class="tb-hero-kicker">TECHBID AGENT · 技术标智能编制</div>
+  <h1>技术标智能编制平台</h1>
+  <p>从招标文件、清单、施工图到合规 Word 的全流程助手：写得更全、更准、更快。</p>
+  <span class="tb-pill">清单按 GB50300 分级</span><span class="tb-pill">危大与特殊工艺识别</span><span class="tb-pill">章节写作方向</span><span class="tb-pill">PDF 页数校验</span><span class="tb-pill">案例知识库</span>
+</div>
+""", unsafe_allow_html=True)
 st.markdown(f"### {project['name']}")
 DARK = kb.is_dark(project)
 PAGE_LIMITED = kb.is_page_limited(project)
@@ -666,8 +795,8 @@ if project.get("tech_weight"):
 st.caption(" ｜ ".join(tags))
 
 tabs = st.tabs(["① 招标解析", "② 工程量清单", "③ 图纸分析", "④ 目录与页数", "⑤ 正文生成",
-                "⑥ 资源与进度", "⑦ 审标与导出", "⑧ 平台说明"])
-t_tender, t_boq, t_dwg, t_plan, t_gen, t_res, t_check, t_about = tabs
+                "⑥ 资源与进度", "⑦ 审标与导出", "⑧ 案例知识库", "⑨ 平台说明"])
+t_tender, t_boq, t_dwg, t_plan, t_gen, t_res, t_check, t_case, t_about = tabs
 # 跨标签页可见的“正在生成”总进度条占位（仅在生成/自动补全时显示，空闲时清空）
 global_gen_slot = st.empty()
 
@@ -1136,7 +1265,7 @@ with t_plan:
     st.caption("说明：页数/字数由评分分值决定；章内节数参考同类中标技术标经验（方案类章节建议 8～14 节、管理类 6～9 节），"
                "实际目录以现有小节为准；可在下方逐章填写或让 AI 生成本章针对性写作方向，用于解决通用套话、突出本项目特点。")
 
-    # 一键 AI 自动生成全部章节写作方向
+    # ===================== 写作方向工作台（方案 B：左章节目录 + 右编辑区） =====================
     cfg_plan = get_api_cfg()
     _llm_plan_on = bool(cfg_plan["api_key"] and cfg_plan["base_url"] and cfg_plan["model"])
     _dirs = project.setdefault("wr_directions", {})
@@ -1156,10 +1285,34 @@ with t_plan:
         except Exception:
             pass
 
-    _all_auto = st.button("✨ 一键自动生成全部章节写作方向（调用大模型6次，生成后可再手动修改）",
-                          disabled=not _llm_plan_on, key=f"auto_dir_all_{pid_key}")
-    if not _llm_plan_on:
-        st.caption("未配置大模型接口：仍可手动填写写作方向；配置接口后可点“AI 自动生成本章写作方向”。")
+    def _ch_dir_done(ch: dict) -> bool:
+        if str(_dirs.get(f"ch_{ch['no']}", "") or "").strip():
+            return True
+        return any(str(_dirs.get(f"u_{u['id']}", "") or "").strip() for u in ch.get("units", []))
+
+    st.markdown('<div class="tb-wb-title">✍️ 写作方向工作台</div>', unsafe_allow_html=True)
+    st.markdown('<div class="tb-wb-sub">左侧选章节、右侧填方向；可手填也可让 AI 生成。写作方向会自动注入本章/本节正文提示词，减少通用套话、突出本项目特点。</div>', unsafe_allow_html=True)
+
+    _wb_left, _wb_right = st.columns([0.32, 0.68], gap="medium")
+    with _wb_left:
+        with st.container(border=True):
+            st.markdown("**六章写作方向**")
+            _done_n = sum(1 for ch in plan["chapters"] if _ch_dir_done(ch))
+            st.caption(f"已填写 {_done_n} / {len(plan['chapters'])} 章 · ● 已填写 / ○ 待填写")
+            _wb_opts = []
+            for _ch in plan["chapters"]:
+                _st_txt = "●" if _ch_dir_done(_ch) else "○"
+                _wb_opts.append(f"{_ch['no']}. {_ch['title']}（{_ch['score']:g}分 {_st_txt}）")
+            _wb_sel_key = f"dir_wb_sel_{STORE_PID}"
+            if st.session_state.get(_wb_sel_key) not in _wb_opts:
+                st.session_state.pop(_wb_sel_key, None)
+            _wb_sel = st.radio("选择章节", _wb_opts, key=_wb_sel_key, label_visibility="collapsed")
+            _sel_i = _wb_opts.index(_wb_sel)
+            _sel_ch = plan["chapters"][_sel_i]
+            st.caption("修改后自动保存到当前工作区；生成正文时优先执行。")
+            _all_auto = st.button("✨ 一键生成全部章节方向", key=f"auto_dir_all_{pid_key}",
+                                  disabled=not _llm_plan_on, width="stretch",
+                                  help="调用大模型依次为六章生成针对性写作方向，生成后可继续手动修改。")
     if _all_auto:
         _ok_n = 0
         with st.status("正在结合项目概况、图纸、清单与评分标准生成各章针对性写作方向…", expanded=True) as _st_auto:
@@ -1177,7 +1330,67 @@ with t_plan:
                             state="complete" if _ok_n else "error")
         st.rerun()
 
-    st.markdown("##### 章节目录、二级小节与针对性写作方向")
+    with _wb_right:
+        with st.container(border=True):
+            st.markdown(f"#### 第{_sel_ch['no']}章　{_sel_ch['title']}")
+            st.caption(f"{_sel_ch['score']:g} 分 · 建议 {fmt_pages(_sel_ch['pages'])} 页 / {_sel_ch['chars']:,} 字 · 建议 {_sel_ch.get('recommended_sections', '—')} 节（实际 {len(_sel_ch['units'])} 节）")
+            _crit = next((r["criteria"] for r in project.get("rubric", [])
+                          if str(_sel_ch["no"]) in [str(x) for x in r.get("chapters", [])]), "—")
+            st.caption("评分标准：" + str(_crit)[:500])
+            st.markdown("**本章写作方向**")
+            _ch_key = f"dir_ch_{STORE_PID}_{_sel_ch['no']}"
+            _ch_saved = _dirs.get(f"ch_{_sel_ch['no']}", "")
+            if _ch_key not in st.session_state:
+                st.session_state[_ch_key] = _ch_saved
+            _ch_val = st.text_area(
+                "本章写作方向（评委关注点、必须结合本单体的内容、易失分点等）",
+                key=_ch_key, height=130, label_visibility="collapsed",
+                placeholder="例如：结合215#、216#两栋学生宿舍分别说明；主体结构突出装配式与阻尼器；质量措施按GB50300分部逐项展开……")
+            if (_ch_val or "").strip() != (_dirs.get(f"ch_{_sel_ch['no']}", "") or "").strip():
+                _save_dir(f"ch_{_sel_ch['no']}", _ch_val)
+            _b1, _b2 = st.columns([0.34, 0.66])
+            if _b1.button("🤖 AI 生成本章方向", key=f"auto_dir_ch_{pid_key}_{_sel_ch['no']}",
+                          disabled=not _llm_plan_on, width="stretch"):
+                with st.spinner(f"正在生成第 {_sel_ch['no']} 章写作方向…"):
+                    try:
+                        _new_dir = writer.auto_chapter_directions(project, _sel_ch, cfg_plan, boq=project.get("boq"))
+                        _save_dir(f"ch_{_sel_ch['no']}", _new_dir)
+                        st.session_state[_ch_key] = _new_dir
+                        st.success("已生成并保存本章写作方向，可继续手动修改。")
+                        st.rerun()
+                    except Exception as _e:  # noqa
+                        st.error(f"AI 生成失败：{str(_e)[:200]}")
+            if _b2.button("💾 保存本章方向", key=f"save_dir_ch_{pid_key}_{_sel_ch['no']}", width="stretch"):
+                _save_dir(f"ch_{_sel_ch['no']}", _ch_val)
+                st.success("已保存到当前工作区，生成正文时生效。")
+            if not _llm_plan_on:
+                st.caption("未配置大模型接口：仍可手动填写写作方向；配置接口后可点“AI 生成本章方向”。")
+            st.divider()
+            st.markdown("**指定小节针对性写作方向**")
+            _sel_key = f"dir_usel_{STORE_PID}_{_sel_ch['no']}"
+            _opts = ["（整章通用，不单独指定小节）"] + [f"{u['num']} {u['title']}" for u in _sel_ch["units"]]
+            _sel = st.selectbox("如需对某一小节单独补充针对性要求，请选择小节：", _opts, key=_sel_key)
+            if _sel != _opts[0]:
+                _idx = _opts.index(_sel) - 1
+                _u_sel = _sel_ch["units"][_idx]
+                _u_key = f"dir_u_{STORE_PID}_{_u_sel['id']}"
+                _u_saved = _dirs.get(f"u_{_u_sel['id']}", "")
+                if _u_key not in st.session_state:
+                    st.session_state[_u_key] = _u_saved
+                _u_val = st.text_area(f"「{_sel}」针对性写作要求（本节必须写到的内容）",
+                                      key=_u_key, height=100,
+                                      placeholder="例如：结合本单体清单写出钢筋、混凝土、模板工程量；补充阻尼器安装工艺与验收标准……")
+                if (_u_val or "").strip() != (_dirs.get(f"u_{_u_sel['id']}", "") or "").strip():
+                    _save_dir(f"u_{_u_sel['id']}", _u_val)
+                for _uu in _sel_ch["units"]:
+                    if _uu.get("id") == _u_sel["id"]:
+                        _uu["direction"] = (_u_val or "").strip()
+                st.caption("该小节方向会自动注入本节正文提示词；手改后即时保存。")
+            else:
+                st.caption("也可在上方选择某一小节，单独填写必须写到的内容。")
+
+    st.markdown("##### 📚 章节目录与二级小节明细（只读查看）")
+    st.caption("配页、建议节数与子结构供查看；如需修改写作方向，请在上方工作台操作。")
     for ch in plan["chapters"]:
         with st.expander(f"{ch['no']} {ch['title']} — {ch['score']:g} 分 / {fmt_pages(ch['pages'])} 页 / {ch['chars']:,} 字 / {len(ch['units'])} 节（建议 {ch.get('recommended_sections', '—')} 节）", expanded=False):
             st.caption("评分标准：" + next((r["criteria"] for r in project.get("rubric", [])
@@ -1187,53 +1400,9 @@ with t_plan:
                 ur.append({"编号": u["num"], "小节标题": u["title"], "页数": fmt_pages(u["pages"]),
                            "目标字数": f"{u['chars']:,}", "经验权重": u.get("weight", 1.0),
                            "建议子结构": "；".join(u.get("hint", [])[:5]),
-                           "写作要点数": len(u["points"])})
+                           "写作要点数": len(u["points"]),
+                           "本节方向": "已填写" if str(_dirs.get(f"u_{u['id']}", "") or "").strip() else "—"})
             st.dataframe(pd.DataFrame(ur), hide_index=True, width="stretch")
-
-            st.markdown("**✍️ 本章写作方向与针对性要求（可手动填写，也可 AI 自动生成）**")
-            _ch_key = f"dir_ch_{STORE_PID}_{ch['no']}"
-            _ch_saved = _dirs.get(f"ch_{ch['no']}", "")
-            if _ch_key not in st.session_state:
-                st.session_state[_ch_key] = _ch_saved
-            _ch_val = st.text_area(
-                "本章写作方向（评委关注点、必须结合本单体的内容、易失分点等）",
-                key=_ch_key, height=100,
-                placeholder="例如：结合215#、216#两栋学生宿舍分别说明；主体结构突出装配式与阻尼器；质量措施按GB50300分部逐项展开……")
-            if (_ch_val or "").strip() != (_dirs.get(f"ch_{ch['no']}", "") or "").strip():
-                _save_dir(f"ch_{ch['no']}", _ch_val)
-            _ac1, _ac2 = st.columns([0.34, 0.66])
-            if _ac1.button("🤖 AI 自动生成本章写作方向", key=f"auto_dir_ch_{pid_key}_{ch['no']}",
-                           disabled=not _llm_plan_on, width="stretch"):
-                with st.spinner(f"正在生成第 {ch['no']} 章写作方向…"):
-                    try:
-                        _new_dir = writer.auto_chapter_directions(project, ch, cfg_plan, boq=project.get("boq"))
-                        _save_dir(f"ch_{ch['no']}", _new_dir)
-                        st.session_state[_ch_key] = _new_dir
-                        st.success("已生成并保存本章写作方向，可继续手动修改。")
-                        st.rerun()
-                    except Exception as _e:  # noqa
-                        st.error(f"AI 生成失败：{str(_e)[:200]}")
-            _ac2.caption("写作方向会自动注入本章所有小节的正文提示词；手改后即时保存到当前工作区。")
-
-            _sel_key = f"dir_usel_{STORE_PID}_{ch['no']}"
-            _opts = ["（整章通用，不单独指定小节）"] + [f"{u['num']} {u['title']}" for u in ch["units"]]
-            _sel = st.selectbox("如需对某一小节单独补充针对性要求，请选择小节：", _opts, key=_sel_key)
-            if _sel != _opts[0]:
-                _idx = _opts.index(_sel) - 1
-                _u_sel = ch["units"][_idx]
-                _u_key = f"dir_u_{STORE_PID}_{_u_sel['id']}"
-                _u_saved = _dirs.get(f"u_{_u_sel['id']}", "")
-                if _u_key not in st.session_state:
-                    st.session_state[_u_key] = _u_saved
-                _u_val = st.text_area(f"「{_sel}」针对性写作要求（本节必须写到的内容）",
-                                      key=_u_key, height=80,
-                                      placeholder="例如：结合本单体清单写出钢筋、混凝土、模板工程量；补充阻尼器安装工艺与验收标准……")
-                if (_u_val or "").strip() != (_dirs.get(f"u_{_u_sel['id']}", "") or "").strip():
-                    _save_dir(f"u_{_u_sel['id']}", _u_val)
-                # 同时同步到 unit 字典，确保本轮生成立即带上
-                for _uu in ch["units"]:
-                    if _uu.get("id") == _u_sel["id"]:
-                        _uu["direction"] = (_u_val or "").strip()
 
     st.download_button("⬇️ 下载目录与页数分配 CSV",
                        dfp.to_csv(index=False).encode("utf-8-sig"),
@@ -2186,7 +2355,195 @@ with t_check:
         st.caption(note)
 
 # --------------------------------------------------------------------------- #
-# ⑧ 平台说明
+# ⑧ 案例知识库（SQLite + GitHub 同步 + AI 消化）
+# --------------------------------------------------------------------------- #
+with t_case:
+    st.markdown("#### 📚 案例知识库（AI 自动消化 · 越用越懂）")
+    st.caption("把其他招标文件、中标技术标、评分办法、专项方案投进来，AI 自动提炼：招标硬性要求、评分办法、目录结构、高分写法、可复用写作要点、危大/特殊工艺与平台优化建议。"
+               "入库后，后续生成同类型标书正文或 AI 章节方向时，会自动按章节关键词调用案例要点，实现持续优化。")
+
+    _case_cfg = get_api_cfg()
+    _case_llm_on = bool(_case_cfg["api_key"] and _case_cfg["base_url"] and _case_cfg["model"])
+    _case_sync_key = f"case_synced_{gh_cfg.get('repo')}_{gh_cfg.get('branch')}_{gh_enabled}"
+    if gh_enabled and not st.session_state.get(_case_sync_key):
+        try:
+            _cs = case_db.sync_cloud(gh_cfg)
+            st.session_state["case_sync_note"] = _cs.get("note", "")
+        except Exception as _e:  # noqa
+            st.session_state["case_sync_note"] = "案例库云端同步失败：" + str(_e)[:220]
+        st.session_state[_case_sync_key] = True
+
+    if gh_enabled:
+        st.success("☁️ 案例库云端同步已启用：与左侧云备份使用同一私有仓库，保存到 cases/case_library.json，应用重启、重新部署、换设备或多人使用都可共享。"
+                   + ((" " + str(st.session_state.get("case_sync_note"))) if st.session_state.get("case_sync_note") else ""))
+        _sync_c1, _sync_c2 = st.columns([0.3, 0.7])
+        if _sync_c1.button("🔄 立即同步云端案例库", key="case_sync_btn"):
+            try:
+                _cs2 = case_db.sync_cloud(gh_cfg)
+                st.success(_cs2.get("note") or "案例库已同步。")
+                st.rerun()
+            except Exception as _e:  # noqa
+                st.error("案例库云端同步失败：" + str(_e)[:260])
+        _sync_c2.caption("采用条目级时间戳合并 + 云端文件 SHA 校验，避免多人同时投入案例时互相覆盖。")
+    else:
+        st.warning("当前未启用 GitHub 云备份：案例保存在本机容器 SQLite 数据库（userdata/case_library.db），在本会话/容器存活期间有效；"
+                   "应用重启或重新部署后可能被清空。在左侧「☁️ 断点云备份」填写访问令牌并启用后，案例库会自动同步到私有仓库，实现长期保存和多人共享。")
+
+    if st.session_state.get("case_flash"):
+        st.success(st.session_state.pop("case_flash"))
+
+    _cases_now = case_db.list_cases()
+    _pt_total = sum(len((c.get("digest") or {}).get("reusable_points") or []) for c in _cases_now)
+    _pt_cover = len({c.get("project_type") for c in _cases_now if c.get("project_type")})
+    _m1, _m2, _m3 = st.columns(3)
+    _m1.metric("已入库有效案例", len(_cases_now))
+    _m2.metric("已沉淀可复用写作要点", _pt_total)
+    _m3.metric("覆盖项目类型", _pt_cover)
+
+    with st.container(border=True):
+        st.markdown("##### ➕ 投入新案例（AI 自动消化并入库）")
+        _up_files = st.file_uploader(
+            "上传案例资料（可多选：招标文件 / 中标技术标 / 评分办法 / 专项方案；支持 PDF、DOCX、TXT、MD）",
+            type=["pdf", "docx", "txt", "md"], accept_multiple_files=True, key="case_files")
+        _cc1, _cc2, _cc3 = st.columns([1.7, 1, 1])
+        _c_title = _cc1.text_input("案例名称（便于以后识别）", key="case_title",
+                                   placeholder="例如：河北金融二标段中标技术标")
+        _c_type = _cc2.selectbox("资料类型", case_db.CASE_TYPES, key="case_type_sel")
+        _pt_labels = ["自动识别"] + list(case_db.PROJECT_TYPES.values())
+        _c_pt_label = _cc3.selectbox("项目类型", _pt_labels, key="case_ptype_sel")
+        _c_tags = st.text_input("标签（可选，用逗号分隔）", key="case_tags",
+                                placeholder="例如：宿舍、暗标、150页、装配式")
+        _btn_case = st.button("🧠 AI 自动消化并写入案例库", type="primary", key="case_digest_btn",
+                              disabled=not _case_llm_on)
+        if not _case_llm_on:
+            st.caption("未配置大模型接口：请先在左侧「⚙️ 大模型接口设置」填写接口地址、模型名称和接口密钥；配置后才能自动消化案例。")
+        elif not _up_files:
+            st.caption("上传文件后点击按钮；建议同时上传招标文件和中标技术标，AI 可以把“评分要求”和“高分写法”对应起来。")
+        if _btn_case:
+            if not (_c_title or "").strip():
+                st.error("请填写案例名称。")
+            elif not _up_files:
+                st.error("请至少上传一个案例文件。")
+            else:
+                _files_data = [(f.name, f.getvalue()) for f in _up_files]
+                _rev_pt = {v: k for k, v in case_db.PROJECT_TYPES.items()}
+                _sel_pt = "" if _c_pt_label == "自动识别" else _rev_pt.get(_c_pt_label, "")
+                with st.status("正在读取案例文件并调用大模型消化…", expanded=True) as _case_st:
+                    try:
+                        _case_st.write("① 提取文件文字并节选重点内容…")
+                        _res = case_db.digest_case(_c_title.strip(), _c_type, _files_data, _case_cfg, _sel_pt)
+                        _dg = _res["digest"]
+                        _case_st.write(f"② AI 消化完成：原文约 {_res['raw_chars']:,} 字，提炼可复用要点 {len(_dg.get('reusable_points') or [])} 条。")
+                        _new_case = case_db.add_case(
+                            _c_title.strip(), _c_type, _dg.get("project_type") or "other", _dg,
+                            source_files=_res["source_files"], raw_text=_res["raw_text"],
+                            tags=_c_tags, workspace_id=WORKSPACE_ID)
+                        st.session_state["case_show_id"] = _new_case["id"]
+                        st.session_state["case_focus_once"] = _new_case["id"]
+                        _msg = f"案例《{_new_case['title']}》已写入案例库，后续同类章节会自动参考。"
+                        if gh_enabled:
+                            try:
+                                case_db.sync_cloud(gh_cfg)
+                                _msg += " 已同步到云端私有仓库。"
+                            except Exception as _ce:  # noqa
+                                _msg += " 本地已保存，但云端同步失败：" + str(_ce)[:140]
+                        st.session_state["case_flash"] = _msg
+                        _case_st.update(label="AI 消化并写入完成", state="complete")
+                        st.rerun()
+                    except Exception as _e:  # noqa
+                        _case_st.update(label="AI 消化失败", state="error")
+                        st.error("AI 消化失败：" + str(_e)[:300])
+
+    st.markdown("##### 📖 已入库案例")
+    if not _cases_now:
+        st.info("案例库还是空的。上传第一份招标文件或中标技术标，AI 消化后会沉淀为可复用的写作知识；之后每个新案例都会让同类标书写得更准。")
+    else:
+        _fc1, _fc2 = st.columns([1, 1])
+        _pt_filter_label = _fc1.selectbox("按项目类型筛选", ["全部"] + list(case_db.PROJECT_TYPES.values()),
+                                          key="case_filter_pt")
+        _kw_filter = _fc2.text_input("搜索案例名称 / 标签 / 摘要", key="case_filter_kw")
+        _rev_pt2 = {v: k for k, v in case_db.PROJECT_TYPES.items()}
+        _filtered = list(_cases_now)
+        if _pt_filter_label != "全部":
+            _ftype = _rev_pt2.get(_pt_filter_label, "")
+            _filtered = [c for c in _filtered if c.get("project_type") == _ftype]
+        if (_kw_filter or "").strip():
+            _kw = _kw_filter.strip().lower()
+            _filtered = [c for c in _filtered
+                         if _kw in (c.get("title") or "").lower() or _kw in (c.get("tags") or "").lower()
+                         or _kw in (c.get("summary") or "").lower()]
+        if not _filtered:
+            st.caption("当前筛选条件下没有案例。")
+        else:
+            _rows = []
+            for _c in _filtered:
+                _dg0 = _c.get("digest") or {}
+                _rows.append({
+                    "案例名称": _c.get("title", ""),
+                    "资料类型": _c.get("case_type", ""),
+                    "项目类型": case_db.PROJECT_TYPES.get(_c.get("project_type"), "其他/通用"),
+                    "标签": _c.get("tags", ""),
+                    "原文约字数": int(_c.get("raw_chars") or 0),
+                    "可复用要点": len(_dg0.get("reusable_points") or []),
+                    "更新时间": time.strftime("%m-%d %H:%M", time.localtime(int(_c.get("updated_at") or 0))),
+                })
+            st.dataframe(pd.DataFrame(_rows), hide_index=True, width="stretch")
+            _ids = [_c["id"] for _c in _filtered]
+            _label_map = {}
+            for _c in _filtered:
+                _dg0 = _c.get("digest") or {}
+                _label_map[_c["id"]] = (f"{_c.get('title', '')}（{case_db.PROJECT_TYPES.get(_c.get('project_type'), '其他')} · "
+                                        f"可复用要点 {len(_dg0.get('reusable_points') or [])} 条）")
+            if st.session_state.get("case_focus_once") in _ids:
+                st.session_state["case_show_sel"] = st.session_state.pop("case_focus_once")
+            elif st.session_state.get("case_show_sel") not in _ids:
+                st.session_state.pop("case_show_sel", None)
+            _sel_cid = st.selectbox("选择要查看的案例", _ids, format_func=lambda x: _label_map.get(x, x),
+                                    key="case_show_sel")
+            _sel_case = next((c for c in _filtered if c["id"] == _sel_cid), _filtered[0])
+            with st.container(border=True):
+                render_case_digest(_sel_case)
+            _dc1, _dc2 = st.columns([0.35, 0.65])
+            _del_ok = _dc1.checkbox("确认删除该案例", key=f"case_del_chk_{_sel_cid}")
+            if _dc2.button("🗑️ 从案例库删除此案例（不删除云端备份文件，仅标记删除）", key=f"case_del_btn_{_sel_cid}",
+                           disabled=not _del_ok):
+                case_db.soft_delete_case(_sel_cid)
+                _dmsg = "已从案例库删除该案例。"
+                if gh_enabled:
+                    try:
+                        case_db.sync_cloud(gh_cfg)
+                        _dmsg += " 已同步到云端。"
+                    except Exception as _de:  # noqa
+                        _dmsg += " 云端同步失败：" + str(_de)[:140]
+                st.session_state["case_flash"] = _dmsg
+                st.session_state.pop("case_show_sel", None)
+                st.rerun()
+
+    with st.expander("💾 案例库备份、迁移与批量导入"):
+        _payload_exp = case_db.export_payload()
+        st.download_button("⬇️ 下载案例库 JSON 备份（含全部有效/已删除案例，可迁移）",
+                           json.dumps(_payload_exp, ensure_ascii=False, indent=1).encode("utf-8"),
+                           file_name="techbid_案例库_备份.json", mime="application/json", key="case_backup_dl")
+        _imp_case_file = st.file_uploader("上传案例库 JSON 备份（与本地合并，较新版本覆盖旧版本）",
+                                          type=["json"], key="case_import_file")
+        if st.button("⬆️ 导入并合并到案例库", key="case_import_btn", disabled=_imp_case_file is None):
+            try:
+                _imp_obj = json.loads(_imp_case_file.getvalue().decode("utf-8"))
+                _imp_res = case_db.import_payload(_imp_obj)
+                _imsg = f"已导入合并 {_imp_res['imported']} 条，当前共 {_imp_res['total']} 个有效案例。"
+                if gh_enabled:
+                    try:
+                        case_db.sync_cloud(gh_cfg)
+                        _imsg += " 已同步到云端。"
+                    except Exception as _ie:  # noqa
+                        _imsg += " 云端同步失败：" + str(_ie)[:140]
+                st.session_state["case_flash"] = _imsg
+                st.rerun()
+            except Exception as _e:  # noqa
+                st.error("导入失败：" + str(_e)[:240])
+
+# --------------------------------------------------------------------------- #
+# ⑨ 平台说明
 # --------------------------------------------------------------------------- #
 with t_about:
     st.markdown("#### 平台定位与工作流")
@@ -2198,7 +2555,7 @@ with t_about:
         ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：自动识别页数限制、暗标/明标规则、评分项、清单项；解析施工图 PDF 得到图纸目录、专业构成、设计参数，并可提炼图纸会审要点"),
         ("2. 依据评审项生成目录，按分值分配页数", "④ 目录与页数：按评分分值占比自动配页、折算目标字数，逐章展开二级目录"),
         ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑥ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
-        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：必须配置大模型接口后逐小节生成正文（自动注入图纸要点）；支持单 Key 模型分层提速（核心方案/技术类用主模型、通用管理类用 doubao-seed-2-0-mini-260428 轻量模型，失败自动降级，实时统计 token 与估算费用）；按篇幅智能分批（短节5节/常规4节/长节3节）+ 2~4 路并发，失败小节自动后置补跑一轮；逐节落盘自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、备份恢复与可选 GitHub 私有仓库临时云备份"),
+        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：必须配置大模型接口后逐小节生成正文（自动注入图纸要点、章节写作方向与案例知识库要点）；支持单 Key 模型分层提速（核心方案/技术类用主模型、通用管理类用 doubao-seed-2-0-mini-260428 轻量模型，失败自动降级，实时统计 token 与估算费用）；按篇幅智能分批（短节5节/常规4节/长节3节）+ 2~4 路并发，失败小节自动后置补跑一轮；逐节落盘自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、备份恢复与可选 GitHub 私有仓库临时云备份"),
         ("5. 大篇幅标书扩展三、四级目录分块生成", "⑤ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
         ("6. 暗标格式与内容一致性质检", "⑦ 审标：暗标 16 项 / 明标 12 项规则体检，支持上传已有 .docx 审标并自动修正（版式、字体、行距、缩进、对齐、段距、孤行控制、西文换行、空格、中文标点、页眉页脚、目录、暗标身份信息脱敏），输出修正前后对照与复检结果；内容缺失、页数超限保留人工处理提示"),
         ("7. 导出合规技术标", "⑦ 审标与导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word；生成 Word 后自动审标并修正；导出成功后自动清理本地与云端分节缓存（默认开启，可关闭），当前会话保留正文快照可重复导出"),
@@ -2213,6 +2570,7 @@ with t_about:
 - **预置标的 2**：河北交通职业技术学院栾城校区 5#学生宿舍、1#食堂建设项目工程总承包（二标段）（工程总承包，暗标 100 分，页数 ≤100 页）
 - **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（施工总承包·**明标**，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板）
 - **知识库**：{len(kb.KNOWLEDGE.get('entries', []))} 类章节写作要点 + 三套样本标书的二级目录结构
+- **案例知识库（v1.15）**：SQLite 本地数据库 + GitHub 私有仓库 `cases/case_library.json` 同步；支持上传招标文件/中标技术标/评分办法/专项方案，AI 自动消化并注入后续同类章节提示词
 - **资源模板**：房建及环境修复两套（施工机械 {len(kb.TEMPLATES.get('mech', []))}+{len(kb.TEMPLATES.get('env_mech', []))} 项、试验检测仪器 {len(kb.TEMPLATES.get('instruments', []))}+{len(kb.TEMPLATES.get('env_instruments', []))} 项、劳动力工种 {len(kb.TEMPLATES.get('labor', []))}+{len(kb.TEMPLATES.get('env_labor', []))} 个、危大工程 {len(kb.TEMPLATES.get('hazards', []))}+{len(kb.TEMPLATES.get('env_hazards', []))} 项）
 """)
     with col2:
@@ -2239,4 +2597,4 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.14 · 清单层级与图纸研判升级：按 GB50300-2013 区分单位/分部/分项并支持多单体拆分、非房建专业归并；工程概况融合招标/清单/图纸并自动提示参数冲突；危大/超危大与特殊工艺识别注入写作；章/节可手填或 AI 生成针对性写作方向；配页按分值、节数按经验；导出 Word 后自动转 PDF 核对页数，超限压缩重转最多 3 次，未通过保留全部缓存与 Word/PDF 交人工；完整保留 v1.13 工作区隔离与乐观锁、v1.12 自动云恢复、v1.11 进度条/导出补缺/失败保缓存、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.15 · 案例知识库与界面升级：新增案例知识库（SQLite + GitHub 私有仓库同步），上传其他招标案例/AI 自动消化/可复用要点自动注入正文；写作方向升级为独立工作台（左侧章节状态 + 右侧编辑）；全站应用蓝色卡片式原型 UI；生成风格改用“稳重严谨/均衡自然/灵活发散”大白话选项；完整保留 v1.14 清单层级/图纸研判/PDF 页数校验、v1.13 工作区隔离与乐观锁、v1.12 自动云恢复、v1.11 进度条/导出补缺/失败保缓存、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")

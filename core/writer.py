@@ -193,6 +193,16 @@ def build_messages(project: dict, chapter: dict, unit: dict, target_chars: int =
     if points:
         lines = "\n".join(f"- {p}" for p in points)
         user.append(f"【写作要点】\n{lines}")
+    # 案例知识库：按项目类型 + 章节/小节关键词检索已消化案例的可复用要点（越用越准）
+    try:
+        from core import case_db as _case_db
+        _cpts = _case_db.points_for_section(
+            project.get("project_type") or project_type(project), title, chapter_title, limit=5)
+        if _cpts:
+            user.append("【案例知识库可复用要点】（来自平台已消化案例，请结合本工程实际借鉴写法与检查要点，不得照抄其他项目名称，不得编造数据）\n"
+                        + "\n".join(f"- {x}" for x in _cpts))
+    except Exception:
+        pass
     extra = []
     if "表" in title:
         extra.append("本节如涉及表格，正文只需说明配备原则、数量与管理要求，表格由平台自动插入，不要自行绘制表格。")
@@ -432,9 +442,18 @@ def auto_chapter_directions(project: dict, chapter: dict, cfg: dict = None, boq:
     criteria = _criteria_text(chapter, project)
     units = chapter.get("units") or []
     unit_titles = "；".join(f"{u.get('num','')}{u.get('title','')}" for u in units[:20])
+    _case_ctx = ""
+    try:
+        from core import case_db as _case_db
+        _cp = _case_db.points_for_chapter(project.get("project_type") or project_type(project),
+                                          str(chapter.get("title", "")), limit=4)
+        if _cp:
+            _case_ctx = "\n\n【案例知识库可借鉴写法】\n" + "\n".join(f"- {x}" for x in _cp)
+    except Exception:
+        pass
     prompt = (f"你是技术标评审专家。请结合以下项目资料、评分标准和本章小节，梳理本章的针对性写作方向（即评委关注点、必须结合本工程写的内容、容易失分的点）。\n"
               f"【项目综合概况】\n{ov[:3000]}\n\n【本章】{chapter.get('no')}{chapter.get('title')}（{chapter.get('score')}分，{chapter.get('pages')}页）\n{criteria}\n"
-              f"【本章小节】{unit_titles}\n\n要求：用“1. ……”“2. ……”列出6～10条，每条一句话、具体可执行，紧扣本工程单体、专业、工程量、特殊工艺、危大工程或项目类型；不要空话，不要Markdown，不要输出标题。")
+              f"【本章小节】{unit_titles}{_case_ctx}\n\n要求：用“1. ……”“2. ……”列出6～10条，每条一句话、具体可执行，紧扣本工程单体、专业、工程量、特殊工艺、危大工程或项目类型；不要空话，不要Markdown，不要输出标题。")
     msgs = [{"role": "system", "content": "你是具有20年评标经验的技术标专家，擅长把项目特点转化为章节写作指令。"},
             {"role": "user", "content": prompt}]
     model, _ = choose_model(cfg, "fast")

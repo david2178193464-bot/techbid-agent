@@ -384,3 +384,53 @@ def cleanup_all_sections(cfg: dict, prefix: str = "progress", timeout: int = 20,
         except Exception:
             continue
     return deleted
+
+def fetch_generic_json(cfg: dict, path: str, timeout: int = 20) -> tuple:
+    """读取备份仓库中的任意 JSON 文件（如案例库 cases/case_library.json）。
+
+    返回 (payload_dict | None, sha | None)；文件不存在返回 (None, None)。
+    """
+    if not (cfg and cfg.get("repo") and cfg.get("token")):
+        raise RuntimeError("未配置 GitHub 备份仓库或访问令牌")
+    r = requests.get(_url(cfg["repo"], path), headers=_headers(cfg["token"]),
+                     params={"ref": cfg.get("branch") or "main"}, timeout=timeout)
+    if r.status_code == 404:
+        return None, None
+    if r.status_code >= 400:
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "读取"))
+    j = r.json() if isinstance(r.json(), dict) else {}
+    if j.get("type") == "file" and j.get("content") is not None:
+        try:
+            raw = base64.b64decode(j.get("content", "") or "", validate=False)
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception as e:
+            raise RuntimeError(f"云端 JSON 文件解析失败：{str(e)[:120]}")
+        return (obj if isinstance(obj, dict) else None), j.get("sha")
+    if isinstance(j, list):
+        raise RuntimeError("云端路径是目录，请填写具体 JSON 文件路径")
+    return (j if isinstance(j, dict) else None), (j.get("sha") if isinstance(j, dict) else None)
+
+
+def push_generic_json(cfg: dict, path: str, payload: dict, message: str,
+                      sha: str = None, timeout: int = 30) -> dict:
+    """以乐观锁 sha 写入任意 JSON 文件；sha 不匹配/已被更新时抛出含“冲突”的错误。"""
+    if not (cfg and cfg.get("repo") and cfg.get("token")):
+        raise RuntimeError("未配置 GitHub 备份仓库或访问令牌")
+    body = {
+        "message": message or "chore: 更新技术标备份文件",
+        "content": base64.b64encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii"),
+        "branch": cfg.get("branch") or "main",
+    }
+    if sha:
+        body["sha"] = sha
+    r = requests.put(_url(cfg["repo"], path), headers=_headers(cfg["token"]), json=body, timeout=timeout)
+    if r.status_code >= 400:
+        if r.status_code in (409, 422):
+            raise RuntimeError("云端文件版本冲突（409/422）：其他标签页或设备刚更新了该文件，请稍后重试。")
+        raise RuntimeError(_friendly_error(r.status_code, r.text, "写入"))
+    try:
+        j = r.json()
+    except Exception:
+        j = {}
+    return {"commit_sha": ((j.get("commit") or {}).get("sha") or ""),
+            "content_sha": ((j.get("content") or {}).get("sha") or sha or "")}

@@ -3,6 +3,19 @@
 import time
 import requests
 
+# 写作风格（用普通人看得懂的选项代替“生成温度”术语）
+WRITING_STYLE_TEMPS = {
+    "稳重严谨（推荐）": 0.05,
+    "均衡自然": 0.35,
+    "灵活发散": 0.75,
+}
+
+
+def style_temperature(style: str = None, fallback: float = 0.05) -> float:
+    """把界面上的写作风格选项转换为模型温度值。"""
+    return float(WRITING_STYLE_TEMPS.get(style, fallback))
+
+
 PROVIDERS = {
     "火山方舟（豆包）": {
         "base_url": "https://ark.cn-beijing.volces.com/api/v3",
