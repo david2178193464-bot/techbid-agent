@@ -14,41 +14,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Download files, verify, commit and push
+      - name: Download bundle, extract, verify, commit and push
         run: |
-          python3 - <<'PY'
-          import os, urllib.request
-          files = [
-          ("app.py", "https://aka.doubaocdn.com/s/n9bIIK0A6x"),
-          ("README.md", "https://aka.doubaocdn.com/s/0Sf8JklinX"),
-          ("core/analysis.py", "https://aka.doubaocdn.com/s/n7SYXatxYE"),
-          ("core/boq.py", "https://aka.doubaocdn.com/s/spkbOmgcIA"),
-          ("core/case_db.py", "https://aka.doubaocdn.com/s/cV3EVEucax"),
-          ("core/drawings.py", "https://aka.doubaocdn.com/s/cFYup5vFDp"),
-          ("core/hazard_agent.py", "https://aka.doubaocdn.com/s/VrIlXQgKtu"),
-          ("core/helper_agent.py", "https://aka.doubaocdn.com/s/DTijUTQPuw"),
-          ("core/kb.py", "https://aka.doubaocdn.com/s/geuHbY1UBK"),
-          ("core/plan_drawing.py", "https://aka.doubaocdn.com/s/VSzdrMyoRL"),
-          ("core/standards.py", "https://aka.doubaocdn.com/s/3yRmiOxVMs"),
-          ("core/storage.py", "https://aka.doubaocdn.com/s/Jd0gqAUu7n"),
-          ("core/tables.py", "https://aka.doubaocdn.com/s/abEOR6DqJY"),
-          ("core/writer.py", "https://aka.doubaocdn.com/s/ygjLNUaVIb"),
-          ("data/hazard_rules.json", "https://aka.doubaocdn.com/s/PTiX2wDvnk"),
-          ("data/resource_templates.json", "https://aka.doubaocdn.com/s/7vD42Wd8dG"),
-          ("data/standards_catalog.json", "https://aka.doubaocdn.com/s/geE1YleNU1"),
-          ("tests/test_v114.py", "https://aka.doubaocdn.com/s/tcUCYU0Res"),
-          ("tests/test_v115.py", "https://aka.doubaocdn.com/s/iU8MVeVu3L"),
-          ("tests/test_v116.py", "https://aka.doubaocdn.com/s/CKAcQCuV9G"),
-          ]
-          for path, url in files:
-              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-              with urllib.request.urlopen(req, timeout=180) as r:
-                  data = r.read()
-              with open(path, "wb") as f:
-                  f.write(data)
-              print("downloaded", path, len(data))
-          PY
+          curl -fL --retry 3 --retry-delay 2 --max-time 120 -X POST -o /tmp/v116_bundle.tar.gz https://temp.sh/wNyPu/v116_bundle.tar.gz
+          ls -l /tmp/v116_bundle.tar.gz
+          tar -xzf /tmp/v116_bundle.tar.gz -C .
           python3 -m py_compile app.py core/analysis.py core/boq.py core/case_db.py core/drawings.py core/hazard_agent.py core/helper_agent.py core/kb.py core/plan_drawing.py core/standards.py core/storage.py core/tables.py core/writer.py tests/test_v114.py tests/test_v115.py tests/test_v116.py
           git fetch origin main
           git checkout -B main origin/main
