@@ -38,6 +38,19 @@ def project_type(project: dict) -> str:
     return boq_mod.detect_project_type(project or {})
 
 
+def industry_direction(project: dict) -> str:
+    """用户填写的技术标行业方向（如水利工程、市政给排水、高标准农田）；留空时按项目类型自动推断。"""
+    d = str((project or {}).get("industry_direction") or "").strip()
+    if d:
+        return d
+    try:
+        from core import standards as _std
+        inds = _std.detect_industries("", project_type(project))
+        return "、".join(inds) if inds else ""
+    except Exception:
+        return ""
+
+
 def system_prompt(project: dict) -> str:
     ptype = project_type(project)
     expert = PROJECT_TYPE_EXPERT.get(ptype, PROJECT_TYPE_EXPERT["other"])
@@ -45,8 +58,14 @@ def system_prompt(project: dict) -> str:
     dark = bool(project.get("is_dark", True))
     rules = DARK_RULE if dark else OPEN_RULE
     mode = "技术暗标" if dark else "技术标（明标）"
+    direction = industry_direction(project)
+    dir_rule = ""
+    if direction:
+        dir_rule = (f"\n\n【本技术标行业方向：{direction}】必须紧扣该行业方向编写：优先采用该行业的施工工艺、验收口径、"
+                    "危大工程管理要求和标准规范，不得套用与行业不符的房建或其他专业做法；引用法律法规与标准规范时，"
+                    "必须从【已核验标准规范库】中选择该行业对应的现行标准。")
     return (f"你是一名具有20年经验的{expert}技术标编制专家，熟悉建设工程施工质量验收、危大工程管理及{mode}评审规则。"
-            f"当前项目：{pname}。\n\n" + BASE_RULES + "\n" + rules + "\n\n" + SECTION_RULE)
+            f"当前项目：{pname}。\n\n" + BASE_RULES + "\n" + rules + "\n\n" + SECTION_RULE + dir_rule)
 
 
 def overview_text(project: dict) -> str:
@@ -60,6 +79,9 @@ def overview_text(project: dict) -> str:
         f"质量标准：{project.get('quality', '')}",
         f"承包范围：{project.get('scope', '')}",
     ]
+    _dir_txt = industry_direction(project)
+    if _dir_txt:
+        parts.append(f"技术标行业方向：{_dir_txt}")
     if project.get("page_limit"):
         if project.get("is_dark", True):
             parts.append(f"技术标页数要求：不超过{project['page_limit']}页（暗标，不得出现投标人身份信息）")
@@ -137,6 +159,11 @@ def build_messages(project: dict, chapter: dict, unit: dict, target_chars: int =
             f"【所属章节】{chapter.get('no')}{chapter_title}（本章分配 {chapter.get('pages')} 页）\n{_criteria_text(chapter, project)}",
             f"【本节标题】{unit.get('num')}{title}",
             f"【本节目标篇幅】约 {target} 字（正文不少于 {int(target * 0.78)} 字）"]
+    _dir_txt = industry_direction(project)
+    if _dir_txt:
+        user.append("【技术标行业方向（必须贯穿全文）】\n" + _dir_txt +
+                    "\n写作要求：结合该行业方向的施工规范、验收标准、工艺特点和常用管理措施写作；"
+                    "法律法规与标准规范只引用【已核验标准规范库】中对应本行业的条目。")
 
     if project.get("drawings"):
         try:
@@ -231,7 +258,8 @@ def build_messages(project: dict, chapter: dict, unit: dict, target_chars: int =
     if any(k in title + chapter_title for k in ("编制依据", "法律", "法规", "标准", "规范", "依据", "验收")):
         try:
             from core import standards as _std
-            user.append(_std.catalog_block())
+            user.append(_std.catalog_block(direction=project.get("industry_direction") or "",
+                                           project_type=project.get("project_type") or project_type(project)))
         except Exception:
             pass
 
@@ -517,8 +545,10 @@ def auto_chapter_directions(project: dict, chapter: dict, cfg: dict = None, boq:
                 _extra_ctx += "\n\n【施工平面图AI解读】\n" + _pctx
         except Exception:
             pass
+    _dir_txt = industry_direction(project)
+    _dir_line = f"【技术标行业方向】{_dir_txt}（写作方向必须围绕该行业，不得套用房建或其他行业做法）\n" if _dir_txt else ""
     prompt = (f"你是技术标评审专家。请结合以下项目资料、评分标准和本章小节，梳理本章的针对性写作方向（即评委关注点、必须结合本工程写的内容、容易失分的点）。\n"
-              f"【项目综合概况】\n{ov[:3000]}\n\n【本章】{chapter.get('no')}{chapter.get('title')}（{chapter.get('score')}分，{chapter.get('pages')}页）\n{criteria}\n"
+              f"【项目综合概况】\n{ov[:3000]}\n{_dir_line}【本章】{chapter.get('no')}{chapter.get('title')}（{chapter.get('score')}分，{chapter.get('pages')}页）\n{criteria}\n"
               f"【本章小节】{unit_titles}{_case_ctx}{_extra_ctx}\n\n要求：用“1. ……”“2. ……”列出6～10条，每条一句话、具体可执行，紧扣本工程单体、专业、工程量、特殊工艺、危大工程或项目类型；不要空话，不要Markdown，不要输出标题。")
     msgs = [{"role": "system", "content": "你是具有20年评标经验的技术标专家，擅长把项目特点转化为章节写作指令。"},
             {"role": "user", "content": prompt}]

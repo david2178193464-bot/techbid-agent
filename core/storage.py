@@ -134,11 +134,16 @@ def load_sections(pid: str) -> dict:
     return data
 
 
-def save_section(pid: str, uid: str, text: str, source: str = "") -> bool:
-    """保存单个小节（线程安全，供生成线程直接调用）。"""
+def save_section(pid: str, uid: str, text: str, source: str = "", meta: dict = None) -> bool:
+    """保存单个小节（线程安全，供生成线程直接调用）。meta 可保存规范自动核验结果等附加信息。"""
     with _LOCK:
         data = load_sections(pid)
-        data["sections"][uid] = {"text": text, "source": source}
+        item = {"text": text, "source": source}
+        if isinstance(meta, dict):
+            for k, v in meta.items():
+                if k not in ("text", "source"):
+                    item[k] = v
+        data["sections"][uid] = item
         data["updated"] = int(time.time())
         return save_json(_sections_file(pid), data)
 
@@ -204,7 +209,8 @@ def clear_workspace_data(namespace: str) -> int:
     if not safe_ns:
         return 0
     prefixes = (f"sections_{safe_ns}__", f"final_sections_{safe_ns}__", f"drawings_{safe_ns}__", f"directions_{safe_ns}__",
-                f"outline_{safe_ns}__", f"tables_{safe_ns}__", f"plandrawing_{safe_ns}__", f"hazards_ai_{safe_ns}__")
+                f"outline_{safe_ns}__", f"tables_{safe_ns}__", f"plandrawing_{safe_ns}__", f"hazards_ai_{safe_ns}__",
+                f"direction_{safe_ns}__")
     n = 0
     with _LOCK:
         try:
@@ -405,6 +411,28 @@ def save_hazards_ai(pid: str, data: dict) -> bool:
 
 def clear_hazards_ai(pid: str) -> bool:
     return _remove_file(f"hazards_ai_{pid}.json")
+
+
+# --------------------------------------------------------------------------- #
+# v1.17：技术标行业方向（按工作区 + 项目单独保存，互不覆盖）
+# --------------------------------------------------------------------------- #
+def load_direction(pid: str) -> str:
+    data = load_json(f"direction_{pid}.json", {})
+    if isinstance(data, dict):
+        return str(data.get("direction") or "").strip()
+    if isinstance(data, str):
+        return data.strip()
+    return ""
+
+
+def save_direction(pid: str, direction: str) -> bool:
+    with _LOCK:
+        return save_json(f"direction_{pid}.json", {"direction": str(direction or "").strip(),
+                                                    "updated": int(time.time())})
+
+
+def clear_direction(pid: str) -> bool:
+    return _remove_file(f"direction_{pid}.json")
 
 
 def _remove_file(name: str) -> bool:

@@ -6,6 +6,7 @@
 """
 import copy
 import hashlib
+import html as html_lib
 import io
 import json
 import os
@@ -39,6 +40,7 @@ import core.reviewer as reviewer
 import core.standards as standards
 import core.storage as storage
 import core.tables as tables
+import core.table_import as table_import
 import core.writer as writer
 
 st.set_page_config(page_title="技术标智能编制平台", page_icon="📑", layout="wide")
@@ -123,6 +125,25 @@ div[data-testid="stVerticalBlockBorderWrapper"] { background: #fff; border: 1px 
     font-family: inherit;
     font-weight: 500;
 }
+
+/* v1.17 左侧功能栏新版视觉 */
+[data-testid="stSidebar"] { background: linear-gradient(180deg, #eef6ff 0%, #f8fbff 34%, #ffffff 100%); border-right: 1px solid #d7e5f3; box-shadow: 2px 0 16px rgba(17,58,92,.05); }
+[data-testid="stSidebar"] > div:first-child { padding-top: .85rem; }
+.tb-side-brand { background: linear-gradient(135deg, #123f67 0%, #1769aa 65%, #2a92cf 100%); border-radius: 14px; padding: 15px 15px 13px; color: #fff; margin-bottom: 12px; box-shadow: 0 6px 18px rgba(23,105,170,.22); }
+.tb-side-brand .kicker { font-size: 9.5px; letter-spacing: 1.4px; opacity: .75; font-weight: 700; }
+.tb-side-brand h2 { color: #fff; font-size: 18px; margin: 3px 0 4px; font-weight: 750; letter-spacing: .3px; }
+.tb-side-brand p { margin: 0; font-size: 11.5px; opacity: .9; line-height: 1.55; }
+.tb-side-brand .brand-chip { display: inline-block; margin-top: 9px; padding: 3px 9px; border-radius: 999px; background: rgba(255,255,255,.18); font-size: 10.5px; color: #fff; }
+.tb-side-section { font-size: 11px; font-weight: 700; color: #4a6b86; letter-spacing: .6px; margin: 2px 0 5px; }
+[data-testid="stSidebar"] [data-testid="stExpander"] details { border: 1px solid #d7e5f3; border-radius: 12px; background: rgba(255,255,255,.88); box-shadow: 0 2px 9px rgba(23,105,170,.055); }
+[data-testid="stSidebar"] [data-testid="stExpander"] summary { font-weight: 650; color: #1b527e; font-size: 12.8px; }
+[data-testid="stSidebar"] label, [data-testid="stSidebar"] .stCaption { color: #365873; }
+[data-testid="stSidebar"] input, [data-testid="stSidebar"] textarea { background: #fff !important; border-color: #c9dcec !important; }
+[data-testid="stSidebar"] .stButton > button { background: linear-gradient(135deg, #1769aa, #258dcd); color: #fff; border: none; box-shadow: 0 2px 7px rgba(23,105,170,.18); }
+[data-testid="stSidebar"] .stButton > button:hover { background: linear-gradient(135deg, #11578f, #1d7dbb); color: #fff; }
+.tb-direction-box { background: linear-gradient(135deg, #ffffff 0%, #f3f9ff 100%); border: 1px solid #cfe2f3; border-left: 4px solid #258dcd; border-radius: 11px; padding: 10px 12px 9px; margin: 4px 0 10px; box-shadow: 0 2px 9px rgba(23,105,170,.06); }
+.tb-direction-box .t { font-size: 12.5px; font-weight: 700; color: #155383; margin-bottom: 2px; }
+.tb-direction-box .d { font-size: 10.8px; color: #5d788f; line-height: 1.5; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -573,13 +594,49 @@ def cached_parse_boq(data: bytes):
 
 
 with st.sidebar:
-    st.title("📑 技术标智能编制平台")
-    st.caption("招标解析 · 目录配页 · 正文生成 · 暗标合规导出")
+    st.markdown("""
+<div class="tb-side-brand">
+  <div class="kicker">TECHBID AGENT · v1.17</div>
+  <h2>📑 技术标智能编制平台</h2>
+  <p>招标解析 · 目录配页 · 正文生成 · 行业规范核验 · 暗标合规导出</p>
+  <span class="brand-chip">写得更全 · 更准 · 更快</span>
+</div>
+""", unsafe_allow_html=True)
 
+    st.markdown('<div class="tb-side-section">📁 第一步：选择项目</div>', unsafe_allow_html=True)
     options = {f"{p['short']}｜{p['category']}": p["id"] for p in kb.PROJECTS}
     options["＋ 自定义项目（上传招标文件）"] = "custom"
-    sel_label = st.selectbox("① 选择标的 / 项目", list(options.keys()), index=0)
+    sel_label = st.selectbox("① 选择标的 / 项目", list(options.keys()), index=0, label_visibility="collapsed")
     pid = options[sel_label]
+
+    # v1.17 技术标行业方向（按工作区 + 项目独立持久化；写作/目录方向/规范库全部跟随）
+    _pre_pid = pid if pid != "custom" else ((st.session_state.get("custom_project") or {}).get("id") or "custom")
+    _pre_store = f"{WORKSPACE_ID}__{_pre_pid}"
+    _dir_key = f"industry_direction_input_{_pre_store}"
+    if _dir_key not in st.session_state:
+        try:
+            st.session_state[_dir_key] = storage.load_direction(_pre_store) or ""
+        except Exception:
+            st.session_state[_dir_key] = ""
+    st.markdown("""
+<div class="tb-direction-box">
+  <div class="t">🎯 第二步：填写技术标行业方向</div>
+  <div class="d">写清楚这个标是哪个行业的，AI 会按这个方向写正文、生成章节方向；法律法规和标准规范库也会自动切换到对应行业并核验中文名称与编号。留空则按项目类型自动识别。</div>
+</div>
+""", unsafe_allow_html=True)
+    _dir_val = st.text_input("技术标行业方向", key=_dir_key,
+                             placeholder="如：水利工程 / 市政给排水 / 高标准农田",
+                             label_visibility="collapsed")
+    try:
+        _dir_saved = storage.load_direction(_pre_store) or ""
+    except Exception:
+        _dir_saved = ""
+    if str(_dir_val or "").strip() != _dir_saved:
+        try:
+            storage.save_direction(_pre_store, str(_dir_val or "").strip())
+        except Exception:
+            pass
+    st.caption("常见方向：水利工程、房屋建筑工程、市政工程、给排水工程、高标准农田、电力工程、环境修复、园林绿化。")
 
     st.divider()
     with st.expander("⚙️ 大模型接口设置（生成正文必填）", expanded=False):
@@ -711,6 +768,11 @@ project["project_type"] = boq_mod.detect_project_type(project)
 pid_key = project["id"]
 # 本地断点/成品快照/图纸缓存按“工作区__项目”隔离，避免同一容器内多人互相读到/覆盖对方正文
 STORE_PID = f"{WORKSPACE_ID}__{pid_key}"
+# v1.17：读取当前工作区 + 项目的技术标行业方向
+try:
+    project["industry_direction"] = storage.load_direction(STORE_PID) or ""
+except Exception:
+    project["industry_direction"] = ""
 # 当前项目清单按 GB50300 做单位工程/分部归并（已有缓存自动补算）
 if project.get("boq"):
     try:
@@ -800,12 +862,15 @@ if gh_cfg["on"] and gh_cfg["repo"] and gh_cfg["token"] and not st.session_state.
 # --------------------------------------------------------------------------- #
 # 顶部项目头部（原型风格页头）
 # --------------------------------------------------------------------------- #
-st.markdown("""
+_dir_chip = ""
+if str(project.get("industry_direction") or "").strip():
+    _dir_chip = f'<span class="tb-pill">🎯 行业方向：{html_lib.escape(str(project.get("industry_direction")).strip())}</span>'
+st.markdown(f"""
 <div class="tb-hero">
   <div class="tb-hero-kicker">TECHBID AGENT · 技术标智能编制</div>
   <h1>技术标智能编制平台</h1>
   <p>从招标文件、清单、施工图到合规 Word 的全流程助手：写得更全、更准、更快。</p>
-  <span class="tb-pill">可编辑目录</span><span class="tb-pill">平面图AI识别</span><span class="tb-pill">危大识别Agent</span><span class="tb-pill">标准规范核验</span><span class="tb-pill">案例知识库</span><span class="tb-pill">资料助手</span>
+  {_dir_chip}<span class="tb-pill">可编辑目录</span><span class="tb-pill">平面图AI识别</span><span class="tb-pill">危大识别Agent</span><span class="tb-pill">标准规范自动核验</span><span class="tb-pill">案例知识库</span><span class="tb-pill">资料助手</span>
 </div>
 """, unsafe_allow_html=True)
 st.markdown(f"### {project['name']}")
@@ -2030,7 +2095,22 @@ with t_gen:
                     cfg_call["_meta"] = meta
                     text, src = writer.generate_section(project, ch, u, cfg_call)
                     if text and text.strip():
-                        if not storage.save_section(_store_pid, u["id"], text, src):
+                        # v1.17：正文写完后自动核验并修正法律/标准规范编号与中文名称（必要时查工标网/轻量AI复核）
+                        try:
+                            _std_res = standards.auto_correct_text(
+                                text, direction=project.get("industry_direction") or "", cfg=cfg_call,
+                                online=True, use_ai=True, compact=bool(project.get("is_dark", True)))
+                            text = _std_res.get("text") or text
+                            meta["std_audit"] = {
+                                "fixed": len(_std_res.get("fixed") or []),
+                                "pending": len(_std_res.get("pending") or []),
+                                "details": (_std_res.get("fixed") or [])[:12],
+                                "updated": int(time.time()),
+                            }
+                        except Exception as _se:  # noqa
+                            meta["std_audit"] = {"fixed": 0, "pending": 0, "details": [], "error": str(_se)[:120]}
+                        if not storage.save_section(_store_pid, u["id"], text, src,
+                                                     meta={"std_audit": meta.get("std_audit")}):
                             raise RuntimeError("断点写入磁盘失败（存储目录不可写）")
                         return u["id"], text, src, meta
                     last_err = RuntimeError("模型返回空内容")
@@ -2061,6 +2141,8 @@ with t_gen:
                     try:
                         uid, text, src, meta = fut.result()
                         sections[uid] = {"text": text, "source": src}
+                        if isinstance(meta.get("std_audit"), dict):
+                            sections[uid]["std_audit"] = meta["std_audit"]
                         record_model_meta(meta)
                     except Exception as e:  # noqa
                         errs.append((u["id"], str(e)))
@@ -2274,7 +2356,11 @@ with t_gen:
                 item = sections.get(u["id"]) or {}
                 text = item.get("text", "")
                 src_tag = {"llm": "🤖 大模型生成", "offline": "📝 历史草稿", "manual": "✍️ 人工编辑"}.get(item.get("source", ""), "⬜ 未生成")
-                st.markdown(f"**{u['num']}{u['title']}**  · 目标 {u['chars']:,} 字 / {fmt_pages(u['pages'])} 页 · {src_tag} · 当前 {writer.estimate_chars(text):,} 字")
+                _sa = item.get("std_audit") if isinstance(item.get("std_audit"), dict) else None
+                _sa_tag = ""
+                if _sa:
+                    _sa_tag = f" · 🧭 规范自动核验：已修正 {int(_sa.get('fixed') or 0)} 处" + (f"，{int(_sa.get('pending') or 0)} 处待人工" if _sa.get("pending") else "")
+                st.markdown(f"**{u['num']}{u['title']}**  · 目标 {u['chars']:,} 字 / {fmt_pages(u['pages'])} 页 · {src_tag} · 当前 {writer.estimate_chars(text):,} 字{_sa_tag}")
                 with st.popover("查看写作要点 / 建议子结构") if hasattr(st, "popover") else st.container():
                     if u.get("hint"):
                         st.write("**建议子结构：** " + "；".join(u["hint"]))
@@ -2312,7 +2398,7 @@ with t_gen:
 # --------------------------------------------------------------------------- #
 with t_res:
     st.markdown("#### 施工资源计划与进度横道图")
-    st.caption("以下设备、仪器、劳动力、目标表均支持直接增删改行，修改自动保存到当前工作区，导出 Word 时优先采用你的版本；危大工程表可调用 AI 小 Agent 复核。")
+    st.caption("以下设备、仪器、劳动力、目标表均支持直接增删改行，并可通过「批量加行」上传表格截图或粘贴文字自动加入（重复项自动过滤并提示）；修改自动保存到当前工作区，导出 Word 时优先采用你的版本。")
 
     _cfg_res = get_api_cfg()
     _res_llm_on = bool(_cfg_res["api_key"] and _cfg_res["base_url"] and _cfg_res["model"])
@@ -2497,6 +2583,9 @@ with t_res:
         _cfg_cols = {}
         if _cols and _cols[0] == "序号":
             _cfg_cols[_cols[0]] = st.column_config.NumberColumn("序号", disabled=True, width="small")
+        _imp_flash = st.session_state.pop(f"res_imp_msg_{pid_key}_{key}", None)
+        if _imp_flash:
+            st.success(_imp_flash)
         _edited = st.data_editor(
             _df, key=f"res_editor_{pid_key}_{key}", num_rows="dynamic", hide_index=True,
             width="stretch", height=height, column_config=_cfg_cols or None)
@@ -2513,6 +2602,61 @@ with t_res:
                 storage.save_tables(STORE_PID, _ct)
             except Exception:
                 pass
+        # v1.17：图片OCR / 粘贴文本自动加行（自动去重并提示）
+        with st.expander("📥 批量加行：上传表格图片识别，或粘贴文字自动加入（重复项自动过滤）", expanded=False):
+            st.caption("支持 PNG/JPG 表格截图识别表格文字；也可直接复制 Excel、Word、网页表格文字粘贴。"
+                       "同名同型号的设备/仪器、同工种、同目标维度会自动判为重复并跳过，不会覆盖已有行。")
+            _imp_up = st.file_uploader("上传表格截图 / 照片（PNG / JPG / BMP / WEBP）",
+                                       type=["png", "jpg", "jpeg", "bmp", "webp"],
+                                       key=f"res_imp_img_{pid_key}_{key}", accept_multiple_files=False)
+            _ic1, _ic2 = st.columns([1.1, 1.8])
+            _ocr_click = _ic1.button("🔍 先识别图片文字", key=f"res_imp_ocr_{pid_key}_{key}", width="stretch",
+                                     disabled=_imp_up is None)
+            if _imp_up is None:
+                _ic2.caption("先上传图片并识别文字；识别结果会填入下面文本框，可先核对修改再导入。")
+            if _ocr_click and _imp_up is not None:
+                with st.spinner("正在识别图片中的表格文字…"):
+                    try:
+                        _ocr_txt = table_import.ocr_image(_imp_up.getvalue())
+                        st.session_state[f"res_imp_text_{pid_key}_{key}"] = _ocr_txt
+                        st.session_state[f"res_imp_ocr_note_{pid_key}_{key}"] = "已识别图片文字，请核对下方文本后点击「解析并加入表格」。"
+                        st.rerun()
+                    except Exception as _oe:  # noqa
+                        st.error(str(_oe))
+            if st.session_state.get(f"res_imp_ocr_note_{pid_key}_{key}"):
+                st.success(st.session_state.pop(f"res_imp_ocr_note_{pid_key}_{key}"))
+            _imp_txt = st.text_area("或直接粘贴表格文字（每行一条；列之间用空格、制表符或竖线分隔）",
+                                    key=f"res_imp_text_{pid_key}_{key}", height=130,
+                                    placeholder="示例（设备表）：\n插入式混凝土振捣器 ZN-50 12 中国 2024 1.5 振捣半径300mm 混凝土浇筑振捣\n\n示例（劳动力表）：\n电工 0 3 6 8 19 24 8 2 24")
+            _imp_use_ai = st.checkbox("用 AI 整理复杂格式（列错位、多行合并时可选；需配置大模型接口）",
+                                      key=f"res_imp_ai_{pid_key}_{key}", value=False, disabled=not _res_llm_on)
+            _imp_go = st.button("➕ 解析并加入表格", key=f"res_imp_go_{pid_key}_{key}", width="stretch",
+                                disabled=not bool(str(_imp_txt or "").strip()))
+            if _imp_go:
+                _imp_res = table_import.parse_rows(_imp_txt, key, _cols,
+                                                   cfg=(_cfg_res if _imp_use_ai else None), use_ai=bool(_imp_use_ai))
+                if _imp_res.get("error"):
+                    st.error(_imp_res["error"])
+                else:
+                    _merged, _added, _dups = table_import.merge_rows(_edited_rows, _imp_res["rows"], key, _cols)
+                    if _added:
+                        _ct2 = dict(project.get("custom_tables") or {})
+                        _ct2[key] = {"columns": _cols, "rows": _merged}
+                        project["custom_tables"] = _ct2
+                        try:
+                            storage.save_tables(STORE_PID, _ct2)
+                        except Exception:
+                            pass
+                        _dup_txt = ("；已过滤重复 %d 行：%s" % (len(_dups), "、".join(d["name"] for d in _dups[:8]))) if _dups else ""
+                        st.session_state[f"res_imp_msg_{pid_key}_{key}"] = (
+                            f"✅ 已通过{_imp_res['source']}加入 {len(_added)} 行{_dup_txt}")
+                        st.session_state.pop(f"res_editor_{pid_key}_{key}", None)
+                        st.rerun()
+                    elif _dups:
+                        st.warning("没有新增行：识别到的 %d 行全部与表中已有内容重复，已自动过滤：%s"
+                                   % (len(_dups), "、".join(d["name"] for d in _dups[:12])))
+                    else:
+                        st.warning("没有解析出有效数据行，请检查粘贴文字格式，或勾选“用 AI 整理复杂格式”再试。")
         if (project.get("custom_tables") or {}).get(key) is not None and st.button(
                 "↺ 恢复本表默认内容", key=f"res_reset_{pid_key}_{key}"):
             _ct = dict(project.get("custom_tables") or {})
@@ -2640,10 +2784,68 @@ with t_check:
         st.error("⚠️ 目录有未提交修改：为避免按旧目录导出缺章/错章 Word，导出功能暂时锁定。请先到「④ 目录与页数」点击「✅ 完成修改」（或点「放弃未保存修改」取消草稿）。")
 
     # ===== v1.16 法律法规与标准规范编号核验（工标网目录） =====
-    with st.expander("🧭 法律法规与标准规范编号核验（先核对再导出，避免编号年份/名称写错）", expanded=False):
-        st.caption("平台已内置常用法律法规与33条工程标准规范核验目录（对照工标网 f.csres.com 整理）；"
-                   "下表自动扫描当前已生成正文中引用的规范名称与编号，标出“通过 / 需修正 / 未收录（待人工核验） / 待补充编号”。"
-                   "需修正项目建议直接按“建议写法”修改正文，或在写作方向中提示 AI 使用核验目录中的准确编号。")
+    with st.expander("🧭 法律法规与标准规范自动核验（写完自动查、自动改，避免编号/中文名称写错）", expanded=False):
+        _std_dir_now = str(project.get("industry_direction") or "").strip()
+        _std_cat_now = standards.load_catalog().get("standards", [])
+        _std_laws_now = standards.load_catalog().get("laws", [])
+        st.caption(f"平台已内置 {len(_std_cat_now)} 条工程标准规范与 {len(_std_laws_now)} 部常用法律法规，"
+                   "按行业方向自动筛选并对照工标网 f.csres.com 核验。每写完一个小节会自动核验并修正编号与中文名称；"
+                   "下方也可对全部已生成正文一键复核。结果分为“通过 / 需修正 / 待补充编号 / 未收录（待人工核验）”。")
+        if _std_dir_now:
+            _std_inds_now = standards.detect_industries(_std_dir_now, project.get("project_type") or "")
+            st.info(f"🎯 当前行业方向：{_std_dir_now}（匹配行业：{'、'.join(_std_inds_now)}）；编制依据类小节已按该方向注入对应行业法规与标准规范。")
+        _std_flash = st.session_state.pop(f"std_fix_flash_{pid_key}", None)
+        if _std_flash:
+            if _std_flash.startswith("❌"):
+                st.error(_std_flash)
+            else:
+                st.success(_std_flash)
+        _sfc1, _sfc2 = st.columns([1.5, 1])
+        _std_auto_click = _sfc1.button("🤖 自动核验并修正全部正文中的法律/标准规范", key=f"std_auto_fix_{pid_key}",
+                                       width="stretch", disabled=not any((v or {}).get("text") for v in sections.values()))
+        _sfc2.caption("自动修正有依据的编号/名称；拿不准的保留原文并标为“待人工”，不会乱改。")
+        if _std_auto_click:
+            _cfg_std = get_api_cfg()
+            _std_ai_on = bool(_cfg_std.get("api_key") and _cfg_std.get("base_url") and _cfg_std.get("model"))
+            with st.spinner("正在逐节核验并修正正文中的法律、法规、标准规范引用（必要时查询工标网/AI复核）…"):
+                try:
+                    _rep = standards.auto_correct_sections(
+                        sections, direction=_std_dir_now, cfg=_cfg_std if _std_ai_on else None,
+                        online=True, use_ai=_std_ai_on, compact=bool(project.get("is_dark", True)))
+                    _by_uid_fix = {}
+                    _by_uid_pend = {}
+                    for _f in _rep.get("fixed", []):
+                        _by_uid_fix[_f.get("小节")] = _by_uid_fix.get(_f.get("小节"), 0) + 1
+                    for _p in _rep.get("pending", []):
+                        _by_uid_pend[_p.get("小节")] = _by_uid_pend.get(_p.get("小节"), 0) + 1
+                    for _uid, _ntext in (_rep.get("texts") or {}).items():
+                        _old_item = dict(sections.get(_uid) or {})
+                        _old_item["text"] = _ntext
+                        _old_item["source"] = _old_item.get("source") or "manual"
+                        _old_item["std_audit"] = {"fixed": _by_uid_fix.get(_uid, 0), "pending": _by_uid_pend.get(_uid, 0),
+                                                  "details": [x for x in _rep.get("fixed", []) if x.get("小节") == _uid][:12],
+                                                  "updated": int(time.time())}
+                        sections[_uid] = _old_item
+                        try:
+                            storage.save_section(STORE_PID, _uid, _ntext, _old_item["source"], meta=_old_item)
+                        except Exception:
+                            pass
+                    _snap_std = section_snapshot(sections)
+                    if _snap_std:
+                        st.session_state[f"draft_sections_{pid_key}"] = copy.deepcopy(_snap_std)
+                        st.session_state[f"export_sections_{pid_key}"] = copy.deepcopy(_snap_std)
+                        try:
+                            storage.save_final_sections(STORE_PID, sections)
+                        except Exception:
+                            pass
+                    _nf, _np = len(_rep.get("fixed", [])), len(_rep.get("pending", []))
+                    st.session_state[f"std_fix_flash_{pid_key}"] = (
+                        f"✅ 规范自动核验完成：自动修正 {_nf} 处；仍有 {_np} 处存疑待人工核对（已保留下方核验明细与工标网链接）。"
+                        if _nf or _np else "✅ 规范自动核验完成：全部引用均通过，无需修改。")
+                    st.rerun()
+                except Exception as _e:  # noqa
+                    st.session_state[f"std_fix_flash_{pid_key}"] = f"❌ 自动核验失败：{str(_e)[:260]}"
+                    st.rerun()
         _std_rows, _std_sum = standards.verify_sections(sections)
         _sm1, _sm2, _sm3, _sm4 = st.columns(4)
         _sm1.metric("核验通过", int(_std_sum.get("通过", 0)))
@@ -2671,7 +2873,7 @@ with t_check:
         else:
             st.caption("当前已生成正文中暂未检测到带编号的标准规范引用（生成或粘贴正文后会自动扫描）。")
         _lc1, _lc2 = st.columns([1.4, 1])
-        _lk_q = _lc1.text_input("输入标准编号或名称到工标网在线查询", value="", placeholder="例如：GB 50242-2002 或 给水排水管道工程施工及验收规范",
+        _lk_q = _lc1.text_input("输入标准编号或中文名称到工标网在线查询", value="", placeholder="例如：GB 50242-2002 或 给水排水管道工程施工及验收规范",
                                 key=f"csres_q_{pid_key}")
         _lk_click = _lc2.button("🌐 到工标网在线查询", key=f"csres_btn_{pid_key}", width="stretch", disabled=not _lk_q.strip())
         if _lk_q.strip():
@@ -3230,24 +3432,32 @@ with t_case:
 # ⑨ 平台说明
 # --------------------------------------------------------------------------- #
 with t_about:
-    st.markdown("#### 平台定位与工作流（v1.16）")
+    st.markdown("#### 平台定位与工作流（v1.17）")
     st.markdown("""
 本平台把《AI 应用成果征集表——技术标编制及施工方案审核应用》中的 7 步人工编制流程拆成可执行模块，并把三套真实招标文件的评分办法、编制要求、工程量清单与样本目录内置为“知识底座”。
-v1.16 重点升级：目录与小节可自由增删改并需“完成修改”后写正文；资源与进度表可编辑并新增施工平面图上传与 AI 问答；危大工程接入小 Agent 与住建部法规规则库；增加标准规范核验与资料助手。
+v1.17 重点升级：左侧功能栏换新并新增“技术标行业方向”输入；正文写完后自动核验并修正法律/法规/标准规范编号与中文名称（必要时查工标网 + 轻量 AI 复核）；行业方向联动切换规范目录与写作口径；资源表支持上传表格截图 OCR 识别或粘贴文字批量加行，自动过滤重复项并提示。
 """)
     flow = pd.DataFrame([
         ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：识别页数限制、暗标/明标规则、评分项、清单项（按 GB50300 归入单位工程→分部工程，景观/外网并入室外工程）；图纸分析给出“图纸总概况”、六段 AI 提炼、主要参数、危大/超危大与特殊工艺"),
         ("2. 依据评审项生成目录，按分值分配页数，按经验安排节数", "④ 目录与页数：按分值自动配页折算字数；章和小节可直接增删改，小节可手填页数/本节方向；点击“完成修改”后定稿，未提交时正文生成与导出锁定；写作方向工作台支持手填或 AI 生成"),
         ("3. 上传施工平面布置图并编写资源与进度计划", "⑤ 资源与进度：上传 PDF/DWG/DXF/CAD 文字包并让 AI 识别施工总平面布置；AI 主动提问关键现场条件，回答后重新解读；设备/仪器/劳动力/目标表可直接增删改行并自动保存；横道图；危大清单支持 AI 小 Agent 复核（37号令、31号文、2024重大隐患标准、63号缺陷清单）"),
-        ("4. 按目录分块生成标书正文，人工审核微调", "⑥ 正文生成：必须配置大模型接口；逐小节生成并注入图纸要点、平面图解读、危大清单、资源表摘要、章节写作方向、案例知识库要点与已核验规范库；支持主/轻量双层模型、智能分批、并发、失败补跑与逐节落盘续跑"),
+        ("4. 按目录分块生成标书正文，人工审核微调", "⑥ 正文生成：必须配置大模型接口；逐小节生成并注入行业方向、图纸要点、平面图解读、危大清单、资源表摘要、章节写作方向、案例知识库要点与对应行业核验规范库；每节写完自动核验并修正法律/标准规范编号与中文名称；支持主/轻量双层模型、智能分批、并发、失败补跑与逐节落盘续跑"),
         ("5. 大篇幅标书扩展三、四级目录分块生成", "⑥ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展；固定小节 id 保证改动目录不丢已写正文"),
-        ("6. 暗标/明标格式、内容与规范引号质检", "⑦ 审标与导出：暗标/明标规则体检并自动修正；新增法律法规与标准规范编号核验（内置33条标准目录 + 工标网链接/在线查询）；导出前检查缺节并自动补全，失败保留缓存不删除"),
+        ("6. 暗标/明标格式、内容与规范引号质检", "⑦ 审标与导出：暗标/明标规则体检并自动修正；法律法规与标准规范核验覆盖 65 条行业标准 + 23 部法规，支持一键自动核验修正全部正文与中文名称在线查询（工标网）；导出前检查缺节并自动补全，失败保留缓存不删除"),
         ("7. 导出合规技术标并沉淀经验", "⑦ 审标与导出：暗标/明标规范 Word，自动审标修正并转 PDF 核对页数（最多3轮）；⑧ 案例知识库：上传案例 AI 消化入库并与私有仓库同步，写作时按章节自动引用；⑨ 平台说明；⑩ 资料助手：规范查询、资料查阅、润色、格式校对、杂项咨询"),
     ], columns=["原成果流程", "平台对应模块"])
     st.dataframe(flow, hide_index=True, width="stretch")
 
-    st.markdown("#### v1.16 本次升级重点")
+    st.markdown("#### v1.17 本次升级重点")
     st.markdown("""
+- **左侧功能栏焕新 + 技术标行业方向**：左侧新增品牌头部与“技术标行业方向”输入框（如水利工程、房屋建筑、市政给排水、高标准农田、电力工程、环境修复、园林绿化）；方向按“工作区+项目”独立保存，调用大模型写作、章节方向生成、图纸/清单分析与标准规范库全部跟随。
+- **行业法规与标准规范自动切换**：核验目录扩充为 65 条标准规范 + 23 部法律法规，按 8 大行业标注；填写行业方向后，编制依据类章节只注入该行业对应规范；支持直接输入中文标准名称到工标网查询核验，自动判断中文名称和编号是否匹配。
+- **正文写完自动核验并修正**：每生成完一个小节，自动扫描正文中的法律/法规/标准规范引用，本地目录能确定的直接修正编号/年份/中文名称和缺失编号；未收录的自动查工标网；仍存疑的再交给轻量 AI 复核（只采纳能核验的修改，拿不准保留原文并标“待人工”）。
+- **资源表批量加行**：设备表、仪器表、劳动力表、目标表新增「批量加行」：可上传 PNG/JPG 表格截图 OCR 识别文字，也可直接粘贴 Excel/Word/网页表格文字，一键解析加入表格；同名同型号设备/仪器、同工种、同目标自动过滤并提示，不覆盖已有行。
+- **保留 v1.16 全部能力**：可编辑目录与“完成修改”锁定、资源与进度前移、施工平面图上传与 AI 问答、图纸总概况、危大识别小 Agent、室外工程归类、案例知识库、资料助手。
+""")
+    with st.expander("v1.16 升级内容（历史版本）"):
+        st.markdown("""
 - **章节目录完全可编辑**：可直接改章名/分值、增删章；按章编辑小节标题/页数/本节方向、增删小节；改完必须点「✅ 完成修改」，未完成修改时正文生成和 Word 导出会暂时锁定，防止旧目录返工。
 - **资源与进度前移**：标签顺序调整为⑤资源与进度 → ⑥正文生成；资源表可增删改行并自动保存，房建/环境类模板大幅扩充，环境类模板大幅扩充。
 - **施工平面图 AI 解读**：支持上传 PDF/DWG/DXF/CAD文字包 ZIP/TXT；AI 给出图纸总概况与总平面布置说明，并主动提出待确认问题（场地出入口、道路、临设、塔吊、临水临电等），回答后可重新解读，结果自动注入施工部署、平面布置等章节正文。
@@ -3302,7 +3512,7 @@ v1.16 重点升级：目录与小节可自由增删改并需“完成修改”�
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.16 · 可编辑目录 + 资源与进度前移 + 可编辑资源表 + 施工平面图上传与 AI 问答 + 图纸总概况 + 危大识别小 Agent + 标准规范核验 + 室外工程归类 + 资料助手；完整保留 v1.15 案例知识库与新 UI、v1.14 图纸研判/PDF页数校验、v1.13 工作区隔离与乐观锁、v1.12 自动云恢复、v1.11 进度条/导出保缓存、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.17 · 左侧功能栏焕新 + 技术标行业方向 + 行业标准规范自动切换 + 正文写完自动核验修正法律/标准规范 + 资源表图片识别/粘贴批量加行与重复过滤；完整保留 v1.16 可编辑目录、资源与进度前移、施工平面图 AI 问答、危大识别小 Agent、室外工程归类、资料助手及 v1.15 案例知识库 · 仅用于内部技术标编制辅助")
 
 # --------------------------------------------------------------------------- #
 # ⑩ 资料助手（规范查询 / 资料查阅 / 杂项处理）
