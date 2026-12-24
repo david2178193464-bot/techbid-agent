@@ -1,0 +1,34 @@
+name: _tmp_v117_sync
+on:
+  push:
+    paths:
+      - '.github/workflows/_tmp_v117_sync.yml'
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download v1.17 bundle
+        run: curl -fL --retry 3 --retry-delay 2 --max-time 180 -X POST -o /tmp/bundle.tar.gz https://temp.sh/nvXvZ/v117_bundle.tar.gz
+      - name: Extract files
+        run: |
+          mkdir -p /tmp/bundle
+          tar -xzf /tmp/bundle.tar.gz -C /tmp/bundle
+          for f in app.py README.md core/standards.py core/writer.py core/storage.py core/table_import.py data/standards_catalog.json requirements.txt packages.txt tests/test_v117.py; do
+            mkdir -p "$(dirname "$f")"
+            cp "/tmp/bundle/$f" "$f"
+          done
+      - name: Validate python
+        run: python3 -m py_compile app.py core/standards.py core/writer.py core/storage.py core/table_import.py
+      - name: Commit and push
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git reset -- .github/workflows/_tmp_v117_sync.yml
+          git add app.py README.md core/standards.py core/writer.py core/storage.py core/table_import.py data/standards_catalog.json requirements.txt packages.txt tests/test_v117.py
+          git commit -m 'v1.17: 正文规范自动核验修正 + 行业方向与侧栏焕新 + 资源表批量加行去重'
+          git push origin HEAD:main
