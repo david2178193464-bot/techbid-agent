@@ -86,9 +86,12 @@ def detect_special_processes(project: dict, boq: dict = None) -> list:
     return out
 
 
-def _hazard_item(name, level, part, trigger, control, basis="住建部令第37号、建办质〔2018〕31号"):
+def _hazard_item(name, level, part, trigger, control, basis="住建部令第37号、建办质〔2018〕31号",
+                 confidence="规则识别", evidence="", questions=None, category=""):
     return {"name": name, "level": level, "part": part or "全场/相关单体",
-            "trigger": trigger, "control": control, "basis": basis}
+            "trigger": trigger, "control": control, "basis": basis,
+            "confidence": confidence, "evidence": evidence,
+            "questions": list(questions or []), "category": category or ""}
 
 
 def detect_hazards(project: dict, boq: dict = None) -> list:
@@ -237,12 +240,80 @@ def detect_hazards(project: dict, boq: dict = None) -> list:
     if has("水下作业"):
         rows.append(_hazard_item("水下作业工程", "超危大工程", part_default, "水下作业工程",
                                  "专项方案专家论证；潜水作业资质与设备检验；水下监测与应急救生"))
+    # 14 v1.16 危大/超危大“预控项”：房建/EPC 常见但参数尚未明确的危大类别也列入，并标注待复核问题，
+    #    避免只识别出深基坑等少数几项；施工前由技术负责人按图纸/方案确认后确定危大或超危大等级。
+    if mtype in ("building", "epc"):
+        if not any("基坑" in r["name"] for r in rows):
+            rows.append(_hazard_item(
+                "基坑（槽）工程（预控）", "危大工程", part_default,
+                "开挖深度≥3m，或<3m但地质条件、周边环境和地下管线复杂或影响毗邻建（构）筑物安全；开挖深度≥5m属超危大工程",
+                "施工前复核基础埋深、地下室层数及周边管线；达危大标准编制专项施工方案，达超危大组织专家论证；落实支护、降水、临边防护与基坑监测",
+                confidence="预控项（施工前复核）",
+                questions=["基础/地下室开挖深度是否明确？", "基坑周边是否有既有建筑、道路或地下管线？"],
+                category="基坑工程"))
+        if not any("模板" in r["name"] for r in rows):
+            rows.append(_hazard_item(
+                "混凝土模板支撑工程（预控）", "危大工程", part_default,
+                "搭设高度≥5m，或跨度≥10m，或总荷载设计值≥10kN/m²，或集中线荷载设计值≥15kN/m；达8m/18m/15kN/m²/20kN/m 升级超危大",
+                "依据层高、梁板跨度及荷载施工前复核；编制专项施工方案并交底，按方案搭设、验收；浇筑时控制顺序并安排专人监测",
+                confidence="预控项（施工前复核）",
+                questions=["最大模板支撑高度、跨度、梁截面及施工总荷载是多少？", "是否存在高支模或工具式模板（滑模/爬模等）？"],
+                category="模板工程及支撑体系"))
+        if not any("起重" in r["name"] for r in rows):
+            rows.append(_hazard_item(
+                "起重机械安装拆卸及起重吊装工程（预控）", "危大工程", part_default,
+                "塔式起重机、施工升降机、物料提升机等安装拆卸；采用起重机械进行安装或非常规起重单件起吊≥10kN；起重量≥300kN或搭设总高度/基础标高≥200m属超危大",
+                "施工前按施工组织设计确认塔吊/施工升降机布置；核查安拆单位资质、设备备案及人员证件；编制专项方案，设置警戒区并旁站",
+                confidence="预控项（施工前复核）",
+                questions=["现场配置塔式起重机、施工升降机或其他起重机械吗？", "最大起重量、安装高度及是否群塔作业？"],
+                category="起重吊装及安装拆卸工程"))
+        if not any("脚手架" in r["name"] for r in rows):
+            rows.append(_hazard_item(
+                "脚手架工程（预控）", "危大工程", part_default,
+                "落地式钢管脚手架≥24m；悬挑式脚手架、附着式升降脚手架、高处作业吊篮、卸料平台、操作平台、异型脚手架；落地式≥50m或悬挑架体分段≥20m或提升高度≥150m属超危大",
+                "按建筑高度和外架形式编制专项施工方案；架体基础、连墙件、剪刀撑、卸荷及防坠装置验收；分段验收挂牌，定期检查",
+                confidence="预控项（施工前复核）",
+                questions=["外脚手架采用落地式、悬挑式还是附着式升降脚手架？", "建筑高度及是否设置卸料平台、高处作业吊篮？"],
+                category="脚手架工程"))
+        if not any("吊篮" in r["name"] for r in rows):
+            rows.append(_hazard_item(
+                "高处作业吊篮及卸料平台工程（预控）", "危大工程", part_default,
+                "高处作业吊篮、悬挑式卸料平台或操作平台；悬挑式脚手架分段架体搭设高度≥20m属超危大",
+                "编制专项施工方案；吊篮安全锁标定、安全绳独立悬挂；卸料平台搁置点/拉结点/支撑点连接可靠并限定荷载",
+                confidence="预控项（施工前复核）",
+                questions=["外墙装饰/幕墙是否使用高处作业吊篮？", "是否设置悬挑式卸料平台或操作平台？"],
+                category="高处作业"))
+        if not any("有限空间" in r["name"] for r in rows) and has("地下室", "集水坑", "消防水池", "检查井", "化粪池", "污水井", "管沟", "排水沟"):
+            rows.append(_hazard_item(
+                "有限空间作业", "危大工程", part_default,
+                "地下室集水坑、消防水池、检查井、化粪池、管沟等有限空间作业，存在中毒窒息风险",
+                "执行作业审批和“先通风、再检测、后作业”；设专人监护，配备气体检测、机械通风、呼吸防护及应急救援设备",
+                confidence="预控项（施工前复核）",
+                questions=["本项目哪些部位属于有限空间？是否委托专业队伍作业？"],
+                category="有限空间"))
+        try:
+            _sp = detect_special_processes(p, boq)
+        except Exception:
+            _sp = []
+        if _sp:
+            rows.append(_hazard_item(
+                "新技术、新工艺、新材料、新设备工程（预控）", "危大工程", part_default,
+                "采用尚无国家、行业、地方技术标准的新技术、新工艺、新材料、新设备，或设计采用非常规工艺（如阻尼器、特殊防水/保温系统等）",
+                "逐项核查是否具备国家标准/行业标准/地方标准或经过论证的企业标准；无标准的组织专家技术论证，编制专项施工方案及验收标准，首件样板引路",
+                confidence="预控项（施工前复核）",
+                evidence="识别到非常规工艺/特殊做法：" + "、".join(x["name"] for x in _sp[:8]),
+                questions=["所列非常规工艺是否有现行国家/行业/地方标准？是否需组织专家论证？"],
+                category="新技术新工艺"))
     # 去重（按名称）
     seen, out = set(), []
     for r in rows:
         if r["name"] in seen:
             continue
         seen.add(r["name"])
+        r.setdefault("confidence", "规则识别")
+        r.setdefault("evidence", "")
+        r.setdefault("questions", [])
+        r.setdefault("category", "")
         out.append(r)
     return out
 

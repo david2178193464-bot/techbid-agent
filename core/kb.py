@@ -196,19 +196,114 @@ def recommend_sections(score: float, pages: float) -> int:
     return base
 
 
+def _alloc_with_fixed(total: float, weights, fixed_pages):
+    """按权重分配页数；fixed_pages 中非空项按用户指定页数锁定，其余项分配剩余页数。"""
+    fixed = []
+    for x in fixed_pages:
+        try:
+            v = float(x)
+            fixed.append(v if v > 0 else None)
+        except Exception:
+            fixed.append(None)
+    fixed_sum = sum(x for x in fixed if x is not None)
+    free_idx = [i for i, x in enumerate(fixed) if x is None]
+    if not free_idx:
+        return [round(x, 2) if x is not None else 0 for x in fixed]
+    remain = max(0.0, float(total) - fixed_sum)
+    alloc_free = _alloc(remain, [weights[i] for i in free_idx], precision=0.5)
+    out = []
+    j = 0
+    for i in range(len(fixed)):
+        if fixed[i] is not None:
+            out.append(round(fixed[i], 2))
+        else:
+            out.append(alloc_free[j])
+            j += 1
+    return out
+
+
+def outline_from_plan(plan: dict) -> list:
+    """把当前 plan 转为可持久化的自定义目录结构（含稳定 id，供增删改后保持正文不串节）。"""
+    out = []
+    for ch in (plan or {}).get("chapters", []):
+        secs = []
+        for u in ch.get("units", []):
+            secs.append({
+                "id": str(u.get("id") or ""),
+                "title": str(u.get("title") or ""),
+                "pages": u.get("manual_pages"),
+                "weight": float(u.get("weight") or 0) or None,
+            })
+        out.append({
+            "id": str(ch.get("id") or f"ch_{ch.get('ci', len(out) + 1)}"),
+            "title": str(ch.get("title") or ""),
+            "score": float(ch.get("score") or 0),
+            "children": secs,
+        })
+    return out
+
+
+def normalize_outline(outline: list) -> list:
+    """规范化目录：补齐 id、去除空章节/空小节标题（保持顺序）。"""
+    out = []
+    for ci, ch in enumerate(outline or []):
+        if not isinstance(ch, dict):
+            continue
+        title = str(ch.get("title") or "").strip()
+        if not title:
+            continue
+        ch_id = str(ch.get("id") or f"ch_{ci + 1}")
+        secs = []
+        for si, it in enumerate(ch.get("children") or []):
+            if isinstance(it, dict):
+                t = str(it.get("title") or "").strip()
+                if not t:
+                    continue
+                uid = str(it.get("id") or f"{ch_id}_u{si + 1}")
+                row = {"id": uid, "title": t}
+                if it.get("pages") not in (None, ""):
+                    try:
+                        pg = float(it.get("pages"))
+                        if pg > 0:
+                            row["pages"] = pg
+                    except Exception:
+                        pass
+                if it.get("weight") not in (None, ""):
+                    try:
+                        row["weight"] = max(0.1, float(it.get("weight")))
+                    except Exception:
+                        pass
+                secs.append(row)
+            else:
+                t = str(it or "").strip()
+                if t:
+                    secs.append({"id": f"{ch_id}_u{si + 1}", "title": t})
+        if not secs:
+            continue
+        out.append({
+            "id": ch_id,
+            "title": title,
+            "score": max(0.0, float(ch.get("score") or 0) or 0.0),
+            "children": secs,
+        })
+    return out
+
+
 def build_plan(project: dict, page_limit: float = None, outline: list = None):
     """按评分分值权重生成目录与页数分配。
 
+    支持自定义目录（含稳定章节/小节 id）及用户手工指定小节页数。
     返回结构::
 
-        {"chapters": [{"ci", "no", "title", "score", "pages", "chars",
-                       "units": [{"id", "num", "title", "pages", "chars", "points"}]}],
+        {"chapters": [{"ci", "id", "no", "title", "score", "pages", "chars",
+                       "units": [{"id", "num", "title", "pages", "manual_pages", "chars", "points"}]}],
          "total_pages": float, "page_limit": float}
     """
     limit = float(page_limit if page_limit is not None else project.get("page_limit", 100))
     outline = outline if outline is not None else project.get("outline", [])
     scores = [float(c.get("score") or 1) for c in outline]
     ch_pages = _alloc(limit, scores, precision=0.5)
+    project_type = project.get("project_type") or ""
 
     chapters = []
     for ci, ch in enumerate(outline):
@@ -216,40 +311,49 @@ def build_plan(project: dict, page_limit: float = None, outline: list = None):
         if not children:
             continue
         c_pages = ch_pages[ci]
-        _ptype = project.get("project_type") or ""
-        _weights = []
+        _ptype = project_type
+        _weights, _fixed, _titles = [], [], []
         for _it in children:
             if isinstance(_it, dict):
-                _t = _it.get("title", "")
+                _t = str(_it.get("title", ""))
                 _w = float(_it.get("weight") or experience_unit_weight(_t, _ptype))
+                _fixed.append(_it.get("pages"))
             else:
                 _t = str(_it)
                 _w = experience_unit_weight(_t, _ptype)
+                _fixed.append(None)
             _weights.append(max(0.5, _w))
-        u_pages = _alloc(c_pages, _weights, precision=0.5)
+            _titles.append(_t)
+        u_pages = _alloc_with_fixed(c_pages, _weights, _fixed)
         units = []
         for si, title in enumerate(children):
             if isinstance(title, dict):
-                t = title.get("title", "")
+                t = str(title.get("title", ""))
                 w = float(title.get("weight") or experience_unit_weight(t, _ptype))
+                uid = str(title.get("id") or f"{ci + 1}-{si + 1}")
+                manual = title.get("pages")
             else:
                 t = str(title)
                 w = experience_unit_weight(t, _ptype)
+                uid = f"{ci + 1}-{si + 1}"
+                manual = None
             pg = u_pages[si]
             units.append({
-                "id": f"{ci + 1}-{si + 1}",
+                "id": uid,
                 "num": unit_number(project, ci, si),
                 "title": t,
                 "pages": pg,
+                "manual_pages": (round(float(manual), 2) if manual not in (None, "") else None),
                 "chars": int(pg * CHARS_PER_PAGE),
                 "weight": round(w, 2),
-                "points": points_for(t, chapter_no=str(ch.get("no", ""))),
+                "points": points_for(t, chapter_no=str(ci + 1)),
                 "hint": OUTLINE_HINTS.get(project.get("id", ""), {}).get(t, []),
             })
         chapters.append({
             "ci": ci + 1,
-            "no": ch.get("no", str(ci + 1)),
-            "title": ch.get("title", ""),
+            "id": str(ch.get("id") or f"ch_{ci + 1}"),
+            "no": str(ci + 1),
+            "title": str(ch.get("title", "")),
             "score": float(ch.get("score") or 0),
             "pages": c_pages,
             "chars": int(c_pages * CHARS_PER_PAGE),

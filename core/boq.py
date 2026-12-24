@@ -92,6 +92,20 @@ def _parse_scale_units(project: dict) -> list:
     return out[:12]
 
 
+def _is_outdoor_unit(name: str) -> bool:
+    """判断清单中的“单位工程”字段是否实为室外配套专业（应并入室外工程）。"""
+    n = str(name or "").strip()
+    if not n:
+        return False
+    if n in ("室外工程", "室外配套工程", "附属工程"):
+        return True
+    keys = ("景观", "外网", "室外", "绿化", "园林", "庭院", "围墙", "大门", "广场", "道路", "管网", "综合管网")
+    # 单体名（含楼栋/宿舍）不能因为名称里有“景观”等误并入
+    if re.search(r"(\d+[#＃]|号楼|栋|宿舍楼|综合楼|教学楼|厂房|车间|住宅楼)", n):
+        return False
+    return any(k in n for k in keys)
+
+
 def _name_division(ptype: str, name: str, specialty: str = "") -> str:
     """按清单名称 + 专业名称判定分部工程。"""
     nm = name or ""
@@ -104,9 +118,10 @@ def _name_division(ptype: str, name: str, specialty: str = "") -> str:
     if ptype in ("building", "epc"):
         if sp in SPECIALTY_DIVISION:
             return SPECIALTY_DIVISION[sp]
-        if any(k in sp for k in ("绿化", "景观")):
+        if any(k in sp for k in ("绿化", "景观")) or any(k in nm for k in ("绿化", "景观", "室外环境")):
             return "室外环境"
-        if "室外" in sp:
+        if any(k in sp for k in ("室外", "外网", "管网", "综合管网", "围墙", "大门", "广场", "庭院")) or any(
+                k in nm for k in ("室外设施", "室外", "道路", "围墙", "大门", "广场", "庭院")):
             return "室外设施"
         # 建筑工程内部按分项名称进一步细分到 GB50300 分部（顺序体现部位优先）
         _nm_clean = re.sub(r"[（(].*?[）)]", "", nm)
@@ -267,6 +282,19 @@ def classify_boq(boq: dict, project: dict = None) -> dict:
 
     if items:
         enriched = [classify_item(it, project, ptype) for it in items]
+        if ptype in ("building", "epc"):
+            # v1.16：按 GB50300-2013 附录 B/C，景观、外网/室外配套统一归入“室外工程”单位工程
+            # （其下设“室外设施”“室外环境”两个分部工程），避免把专业分部误当成独立单位工程。
+            for it in enriched:
+                un = str(it.get("unit_project") or "")
+                sp = str(it.get("specialty") or "")
+                if _is_outdoor_unit(un) or _is_outdoor_unit(sp):
+                    it["source_unit_project"] = un or sp
+                    if sp and sp not in ("建筑工程",) and _is_outdoor_unit(sp):
+                        it["specialty"] = sp
+                    it["unit_project"] = "室外工程"
+                    if it.get("division") not in ("室外设施", "室外环境", "措施项目", "其他项目"):
+                        it["division"] = _name_division(ptype, it.get("name", ""), it.get("specialty", ""))
         out["items"] = enriched
         units = OrderedDict()
         div_index = {}
@@ -299,6 +327,9 @@ def classify_boq(boq: dict, project: dict = None) -> dict:
                                         "unit": t["unit"], "qty": t["qty"], "specialty": ""})
                 divs.append(d)
             units_list.append({"name": un, "items": u["items"], "divisions": divs})
+        # 建筑/EPC：单体（单位工程）在前，室外工程统一排在最后，便于阅读
+        if ptype in ("building", "epc"):
+            units_list.sort(key=lambda u: (1 if u["name"] == "室外工程" else 0,))
         # 给分组后的主要工程量回填专业名称（便于展示来源）
         spec_by_key = defaultdict(set)
         for it in enriched:
@@ -373,8 +404,9 @@ def _fallback_unit_name(project: dict, ptype: str) -> str:
 
 def _note_for(ptype: str) -> str:
     if ptype in ("building", "epc"):
-        return ("分类口径：依据《建筑工程施工质量验收统一标准》GB50300-2013，单位工程为具备独立施工条件的单体（如215#、216#学生宿舍），"
-                "分部工程按专业性质/工程部位划分（地基与基础、主体结构、建筑装饰装修、建筑屋面、建筑给水排水及供暖、通风与空调、建筑电气、智能建筑、建筑节能、电梯等），措施项目单列。")
+        return ("分类口径：依据《建筑工程施工质量验收统一标准》GB50300-2013，单位工程为具备独立施工条件的单体（如215#、216#学生宿舍）；"
+                "景观、外网等室外配套统一归入“室外工程”单位工程，其下设“室外设施”“室外环境”分部。其余分部工程按专业性质/工程部位划分"
+                "（地基与基础、主体结构、建筑装饰装修、建筑屋面、建筑给水排水及供暖、通风与空调、建筑电气、智能建筑、建筑节能、电梯等），措施项目单列。")
     if ptype == "municipal":
         return "分类口径：单位工程按独立道路/片区/标段划分，分部工程按道路、排水与管网、桥涵隧道、照明与电力、交通、绿化景观等专业划分。"
     if ptype == "farmland":
@@ -386,10 +418,69 @@ def _note_for(ptype: str) -> str:
     return "分类口径：按单位工程（单体/标段）→分部工程（专业）→分项工程/清单项归并。"
 
 
+def merge_outdoor_units_in_view(b: dict, ptype: str = None) -> dict:
+    """对已有分类视图（无原始 items）合并“景观/外网工程/室外…”为“室外工程”单位工程。
+
+    幂等，供 normalize_view 每次调用；确保旧缓存清单也能按 GB50300 正确展示。
+    """
+    ptype = ptype or b.get("project_type") or ""
+    if ptype not in ("building", "epc"):
+        return b
+    units = list(b.get("units") or [])
+    if not units:
+        return b
+    outdoor = [u for u in units if u.get("name") in ("景观", "外网工程", "外网", "绿化", "园林") or _is_outdoor_unit(u.get("name", ""))]
+    # 保留本身已命名为“室外工程”的单位；只有存在需要合并的其他室外单位时重建
+    needs = any(u.get("name") != "室外工程" for u in outdoor)
+    if not needs:
+        # 仅确保排序：室外工程排最后
+        if any(u.get("name") == "室外工程" for u in units):
+            units = [u for u in units if u.get("name") != "室外工程"] + [u for u in units if u.get("name") == "室外工程"]
+            b["units"] = units
+        return b
+    merged = {"name": "室外工程", "items": 0, "divisions": OrderedDict(), "source_units": []}
+    for u in outdoor:
+        merged["source_units"].append(u.get("name"))
+        merged["items"] += int(u.get("items") or 0)
+        for d in u.get("divisions") or []:
+            dv = d.get("name") or "其他项目"
+            tgt = merged["divisions"].setdefault(dv, {"name": dv, "items": 0, "top_items": [], "subitems": []})
+            tgt["items"] += int(d.get("items") or 0)
+            tgt["top_items"].extend(d.get("top_items") or [])
+            for s in d.get("subitems") or []:
+                if s not in tgt["subitems"]:
+                    tgt["subitems"].append(s)
+    divs = []
+    for dv, d in sorted(merged["divisions"].items(), key=lambda kv: _division_order(ptype, kv[0], 999)):
+        d["top_items"] = sorted(d["top_items"], key=lambda x: -(x.get("qty") or 0))[:30]
+        divs.append(d)
+    merged["divisions"] = divs
+    out_units = [u for u in units if u not in outdoor]
+    out_units.append(merged)
+    b["units"] = out_units
+    old_names = set(merged["source_units"])
+    g = []
+    for row in b.get("grouped_top_items") or []:
+        r = dict(row)
+        if r.get("unit_project") in old_names:
+            r["unit_project"] = "室外工程"
+        g.append(r)
+    b["grouped_top_items"] = g[:400]
+    b["unit_count"] = len(out_units)
+    b["division_count"] = sum(len(u.get("divisions") or []) for u in out_units)
+    note = str(b.get("classification_note") or "")
+    extra = " 景观、外网等室外配套已统一并入“室外工程”单位工程（下设室外设施、室外环境分部）。"
+    if "室外工程" not in note:
+        b["classification_note"] = note + extra
+    return b
+
+
 def normalize_view(boq: dict, project: dict = None) -> dict:
-    """界面取数入口：确保已有 units/grouped_top_items；旧缓存自动补算。"""
+    """界面取数入口：确保已有 units/grouped_top_items；旧缓存自动补算/归并。"""
     b = dict(boq or {})
     ptype = detect_project_type(project)
     if not b.get("units") or b.get("project_type") != ptype:
         b = classify_boq(b, project)
+    else:
+        b = merge_outdoor_units_in_view(b, ptype)
     return b

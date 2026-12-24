@@ -5,6 +5,7 @@
 → 人材机/进度横道图/危大工程表 → 暗标合规 Word 导出 → 暗标体检。
 """
 import copy
+import hashlib
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import re
 import secrets
 import threading
 import time
+import uuid
 import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -24,13 +26,17 @@ import core.case_db as case_db
 import core.checker as checker
 import core.docx_export as docx_export
 import core.drawings as drawings
+import core.hazard_agent as hazard_agent
+import core.helper_agent as helper_agent
 import core.gh_backup as gh_backup
 import core.kb as kb
 import core.llm as llm
 import core.parser as parser
+import core.plan_drawing as plan_drawing
 import core.pdf_check as pdf_check
 import core.profiles as profiles
 import core.reviewer as reviewer
+import core.standards as standards
 import core.storage as storage
 import core.tables as tables
 import core.writer as writer
@@ -717,6 +723,26 @@ try:
 except Exception:
     _dirs_loaded = {}
 project["wr_directions"] = _dirs_loaded
+# v1.16：自定义目录、用户编辑资源表、施工平面图解读、危大AI复核结果（按工作区隔离持久化）
+try:
+    _custom_outline = storage.load_outline(STORE_PID)
+    if _custom_outline:
+        project["outline"] = kb.normalize_outline(_custom_outline)
+except Exception:
+    pass
+try:
+    project["custom_tables"] = storage.load_tables(STORE_PID)
+except Exception:
+    project["custom_tables"] = {}
+try:
+    project["plan_drawing"] = storage.load_plan_drawing(STORE_PID)
+except Exception:
+    project["plan_drawing"] = None
+try:
+    project["hazards_ai"] = storage.load_hazards_ai(STORE_PID)
+except Exception:
+    project["hazards_ai"] = None
+
 if "sections" not in st.session_state:
     st.session_state["sections"] = {}
 if pid_key not in st.session_state["sections"]:
@@ -779,7 +805,7 @@ st.markdown("""
   <div class="tb-hero-kicker">TECHBID AGENT · 技术标智能编制</div>
   <h1>技术标智能编制平台</h1>
   <p>从招标文件、清单、施工图到合规 Word 的全流程助手：写得更全、更准、更快。</p>
-  <span class="tb-pill">清单按 GB50300 分级</span><span class="tb-pill">危大与特殊工艺识别</span><span class="tb-pill">章节写作方向</span><span class="tb-pill">PDF 页数校验</span><span class="tb-pill">案例知识库</span>
+  <span class="tb-pill">可编辑目录</span><span class="tb-pill">平面图AI识别</span><span class="tb-pill">危大识别Agent</span><span class="tb-pill">标准规范核验</span><span class="tb-pill">案例知识库</span><span class="tb-pill">资料助手</span>
 </div>
 """, unsafe_allow_html=True)
 st.markdown(f"### {project['name']}")
@@ -794,11 +820,40 @@ if project.get("tech_weight"):
     tags.append(project["tech_weight"])
 st.caption(" ｜ ".join(tags))
 
-tabs = st.tabs(["① 招标解析", "② 工程量清单", "③ 图纸分析", "④ 目录与页数", "⑤ 正文生成",
-                "⑥ 资源与进度", "⑦ 审标与导出", "⑧ 案例知识库", "⑨ 平台说明"])
-t_tender, t_boq, t_dwg, t_plan, t_gen, t_res, t_check, t_case, t_about = tabs
+tabs = st.tabs(["① 招标解析", "② 工程量清单", "③ 图纸分析", "④ 目录与页数", "⑤ 资源与进度",
+                "⑥ 正文生成", "⑦ 审标与导出", "⑧ 案例知识库", "⑨ 平台说明", "⑩ 资料助手"])
+t_tender, t_boq, t_dwg, t_plan, t_res, t_gen, t_check, t_case, t_about, t_helper = tabs
 # 跨标签页可见的“正在生成”总进度条占位（仅在生成/自动补全时显示，空闲时清空）
 global_gen_slot = st.empty()
+
+# --------------------------------------------------------------------------- #
+# v1.16 可编辑目录：草稿/已保存基线比较
+# --------------------------------------------------------------------------- #
+def _canon_outline(outline) -> str:
+    try:
+        return json.dumps(kb.normalize_outline(outline), ensure_ascii=False, sort_keys=True)
+    except Exception:
+        return ""
+
+
+_OUTLINE_DRAFT_KEY = f"outline_draft_{STORE_PID}"
+_OUTLINE_BASE_KEY = f"outline_base_{STORE_PID}"
+try:
+    _init_plan = kb.build_plan(project, page_limit=project.get("page_limit") or 100)
+    _init_outline = kb.outline_from_plan(_init_plan)
+    if _OUTLINE_DRAFT_KEY not in st.session_state or _OUTLINE_BASE_KEY not in st.session_state:
+        st.session_state[_OUTLINE_DRAFT_KEY] = copy.deepcopy(_init_outline)
+        st.session_state[_OUTLINE_BASE_KEY] = _canon_outline(_init_outline)
+except Exception:
+    pass
+
+
+def outline_is_dirty(store_pid: str = STORE_PID) -> bool:
+    draft = st.session_state.get(f"outline_draft_{store_pid}")
+    base = st.session_state.get(f"outline_base_{store_pid}")
+    if draft is None or base is None:
+        return False
+    return _canon_outline(draft) != base
 
 # --------------------------------------------------------------------------- #
 # ① 招标解析
@@ -1129,12 +1184,32 @@ with t_dwg:
             else:
                 st.caption("暂无清单明细，可按图纸与招标文件在正文中补充。")
             st.caption("该结构化概况已在生成“工程概况”小节时自动注入提示词，按“工程基本信息 → 总概况 → 具体工程概况”组织正文。")
-        _hz = _ov.get("hazards") or []
-        with st.expander(f"🚧 危大工程 / 超危大工程识别（{len(_hz)} 项，按住建部令第37号、建办质〔2018〕31号）", expanded=False):
+        _hz = hazard_agent.effective_hazards(project)
+        with st.expander(f"🚧 危大工程 / 超危大工程识别（{len(_hz)} 项，按住建部令第37号、建办质〔2018〕31号、2024版重大隐患判定标准）", expanded=False):
+            st.caption("规则初筛已包含房建常见危大“预控项”和待核实参数；可点击下方小 Agent 结合项目资料与法规规则库进一步复核补充。")
+            if st.button("🤖 危大识别小Agent复核（结果同步到⑤资源与进度与正文）", key=f"dw_haz_ai_{pid_key}",
+                         disabled=not llm_on_d):
+                with st.spinner("危大识别小 Agent 正在复核（约20～60秒）…"):
+                    try:
+                        _hres = hazard_agent.run_ai_agent(project, project.get("boq"), cfg_d)
+                        project["hazards_ai"] = _hres
+                        storage.save_hazards_ai(STORE_PID, _hres)
+                        st.success(f"复核完成：共 {len(_hres.get('hazards', []))} 项（AI补充 {_hres.get('ai_item_count', 0)} 条）。")
+                        st.rerun()
+                    except Exception as _e:  # noqa
+                        st.error(f"AI 危大复核失败：{str(_e)[:240]}")
+            if project.get("hazards_ai"):
+                st.success("当前显示 AI 小 Agent 复核后的清单（已保存并用于危大表/正文/导出）。")
             if _hz:
                 st.dataframe(pd.DataFrame([{"类别": h["level"], "工程名称": h["name"], "所在部位": h["part"],
-                                            "判定条件/规模": h["trigger"], "主要管控要点": h["control"]} for h in _hz]),
+                                            "判定条件/规模": h["trigger"], "主要管控要点": h["control"],
+                                            "识别方式": h.get("confidence", "规则识别")} for h in _hz]),
                              hide_index=True, width="stretch")
+                _qs_all = [(h.get("name"), h.get("questions") or []) for h in _hz if h.get("questions")]
+                if _qs_all:
+                    with st.expander("❓ 危大识别待核实参数（施工前必须确认）", expanded=False):
+                        for _n, _qs in _qs_all[:14]:
+                            st.markdown(f"- **{_n}**：" + "；".join(_qs[:3]))
                 st.caption("说明：图纸/清单未给出具体深度、高度时按常见分部分项预控并提示复核；超危大工程须编制专项施工方案并组织专家论证（不少于5名专家）。上述清单会自动进入“危大工程安全管理措施”正文提示词和附表。")
             else:
                 st.caption("暂未识别到危大工程（可上传施工图或完善工程规模后复核）。")
@@ -1163,6 +1238,11 @@ with t_dwg:
         if an.get("title") or an.get("design_unit"):
             st.markdown(f"**图纸项目名称：** {an.get('title') or '—'}　　**设计单位：** {an.get('design_unit') or '—'}")
 
+        _an_overview = an.get("ai_overview") or drawings.build_overview(an)
+        if _an_overview:
+            an["ai_overview"] = _an_overview
+        st.markdown("##### 📌 图纸总概况")
+        st.info(_an_overview or "暂无图纸总概况（上传施工图解析后自动生成）。")
         with st.expander("图纸解析摘要", expanded=True):
             st.write(an.get("summary") or "—")
 
@@ -1196,6 +1276,12 @@ with t_dwg:
 
         st.markdown("##### AI 图纸要点提炼")
         if an.get("ai_summary"):
+            _ai_total = ""
+            _am = re.search(r"(?:一、|1[.、])\s*总概况[：:]?\s*(.{20,320}?)(?:\n\s*(?:二、|2[.、])|$)", str(an["ai_summary"]), flags=re.S)
+            if _am:
+                _ai_total = re.sub(r"\s+", "", _am.group(1))
+            if _ai_total:
+                st.success("**AI 提炼总概况：** " + _ai_total + "。")
             st.text_area("AI 提炼结果（自动注入正文写作提示词）", value=an["ai_summary"], height=300,
                          key=f"dw_ai_show_{pid_key}", disabled=False)
         if st.button("🤖 AI 提炼图纸要点" + ("" if llm_on_d else "（需先配置 API）"), type="primary",
@@ -1389,20 +1475,287 @@ with t_plan:
             else:
                 st.caption("也可在上方选择某一小节，单独填写必须写到的内容。")
 
-    st.markdown("##### 📚 章节目录与二级小节明细（只读查看）")
-    st.caption("配页、建议节数与子结构供查看；如需修改写作方向，请在上方工作台操作。")
-    for ch in plan["chapters"]:
-        with st.expander(f"{ch['no']} {ch['title']} — {ch['score']:g} 分 / {fmt_pages(ch['pages'])} 页 / {ch['chars']:,} 字 / {len(ch['units'])} 节（建议 {ch.get('recommended_sections', '—')} 节）", expanded=False):
-            st.caption("评分标准：" + next((r["criteria"] for r in project.get("rubric", [])
-                                         if str(ch["no"]) in [str(x) for x in r.get("chapters", [])]), "—"))
-            ur = []
-            for u in ch["units"]:
-                ur.append({"编号": u["num"], "小节标题": u["title"], "页数": fmt_pages(u["pages"]),
-                           "目标字数": f"{u['chars']:,}", "经验权重": u.get("weight", 1.0),
-                           "建议子结构": "；".join(u.get("hint", [])[:5]),
-                           "写作要点数": len(u["points"]),
-                           "本节方向": "已填写" if str(_dirs.get(f"u_{u['id']}", "") or "").strip() else "—"})
-            st.dataframe(pd.DataFrame(ur), hide_index=True, width="stretch")
+    # ===================== v1.16 可编辑目录工作台（章/节增删改 + 完成修改） =====================
+    st.markdown("##### 📝 章节目录与二级小节明细（可直接编辑）")
+    st.caption("可直接在表格中修改：① 章名/分值，表尾空行回车新增章、选中行删除整章；② 选择章节后编辑其小节标题、页数、本节方向，表尾空行回车新增小节、选中行删除小节。"
+               "修改先进入草稿态，点击下方「✅ 完成修改」后才生效并解锁正文生成；改完目录不会丢失已有同名小节的正文。")
+    _draft_key = _OUTLINE_DRAFT_KEY
+    _base_sig_now = st.session_state.get(_OUTLINE_BASE_KEY, "")
+    _draft = copy.deepcopy(st.session_state.get(_draft_key) or kb.outline_from_plan(plan))
+    if not isinstance(_draft, list):
+        _draft = kb.outline_from_plan(plan)
+
+    st.markdown("**① 章节（增删章、改章名和分值）**")
+    _ch_rows = [{"章ID": str(c.get("id") or f"ch_{i + 1}"), "章节名称": str(c.get("title") or ""),
+                 "分值": float(c.get("score") or 0)} for i, c in enumerate(_draft)]
+    if not _ch_rows:
+        _ch_rows = [{"章ID": "", "章节名称": "", "分值": 5.0}]
+    _ch_df = pd.DataFrame(_ch_rows, columns=["章ID", "章节名称", "分值"])
+    _ch_sig_before = hashlib.md5(_canon_outline(_draft).encode("utf-8")).hexdigest()[:10]
+    _edited_ch = st.data_editor(
+        _ch_df, key=f"outline_ch_editor_{STORE_PID}_{_ch_sig_before}", num_rows="dynamic", hide_index=True, width="stretch",
+        column_config={
+            "章ID": None,
+            "章节名称": st.column_config.TextColumn("章节名称", help="修改章节名称；新增章请在表尾空行填写章名", width="large"),
+            "分值": st.column_config.NumberColumn("分值", min_value=0.0, max_value=100.0, step=0.5),
+        })
+    # 把章节表编辑结果合入草稿
+    _old_ch_map = {str(c.get("id")): c for c in _draft if c.get("id")}
+    _new_draft = []
+    _used_ch_ids = set()
+    for _r in _edited_ch.to_dict("records"):
+        _cid = str(_r.get("章ID") or "").strip()
+        if _cid.lower() == "nan":
+            _cid = ""
+        _ctitle = str(_r.get("章节名称") or "").strip()
+        if _ctitle.lower() == "nan":
+            _ctitle = ""
+        try:
+            _cscore = float(_r.get("分值"))
+            if pd.isna(_cscore):
+                _cscore = 5.0
+        except Exception:
+            _cscore = 5.0
+        if not _cid and not _ctitle:
+            continue
+        if _cid and _cid in _old_ch_map:
+            _cobj = copy.deepcopy(_old_ch_map[_cid])
+            _cobj["title"] = _ctitle
+            _cobj["score"] = _cscore
+            if not isinstance(_cobj.get("children"), list):
+                _cobj["children"] = []
+        else:
+            _cid = "ch_" + uuid.uuid4().hex[:8]
+            _cobj = {"id": _cid, "title": _ctitle or "新增章节（请修改名称）", "score": _cscore,
+                     "children": [{"id": "u_" + uuid.uuid4().hex[:8], "title": "新增小节（请修改标题）", "pages": None}]}
+        if _cobj["id"] in _used_ch_ids:
+            continue
+        _used_ch_ids.add(_cobj["id"])
+        _new_draft.append(_cobj)
+    if _canon_outline(_new_draft) != _canon_outline(_draft):
+        _draft = _new_draft
+        st.session_state[_draft_key] = copy.deepcopy(_draft)
+
+    # 小节编辑区
+    if _draft:
+        st.markdown("**② 小节（选择章节 → 增删/改小节标题、页数、本节方向）**")
+        _ch_id_labels = {}
+        for _i, _c in enumerate(_draft):
+            _ch_id_labels[str(_c.get("id"))] = f"{_i + 1}. {_c.get('title') or '（未命名章节）'}（{len(_c.get('children') or [])}节）"
+        _sec_ch_key = f"outline_sec_ch_sel_{STORE_PID}"
+        _ch_ids = list(_ch_id_labels.keys())
+        if st.session_state.get(_sec_ch_key) not in _ch_ids:
+            st.session_state.pop(_sec_ch_key, None)
+        _sec_ch_id = st.selectbox("选择要编辑的章节", _ch_ids, key=_sec_ch_key,
+                                  format_func=lambda x: _ch_id_labels.get(x, x))
+        _sel_ch_obj = next((c for c in _draft if str(c.get("id")) == str(_sec_ch_id)), _draft[0])
+        _old_children = copy.deepcopy(_sel_ch_obj.get("children") or [])
+        _sec_rows = []
+        for _u in _old_children:
+            _uid = str(_u.get("id") or ("u_" + uuid.uuid4().hex[:8]))
+            _pg = _u.get("pages")
+            try:
+                _pg_val = float(_pg) if _pg not in (None, "") else None
+            except Exception:
+                _pg_val = None
+            _sec_rows.append({
+                "节ID": _uid,
+                "小节标题": str(_u.get("title") or ""),
+                "页数": _pg_val,
+                "本节方向": str(_dirs.get(f"u_{_uid}", "") or ""),
+            })
+        _sec_df = pd.DataFrame(_sec_rows, columns=["节ID", "小节标题", "页数", "本节方向"])
+        _sec_sig_before = hashlib.md5(json.dumps(_old_children, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:10]
+        _edited_sec = st.data_editor(
+            _sec_df, key=f"outline_sec_editor_{STORE_PID}_{_sec_ch_id}_{_sec_sig_before}", num_rows="dynamic",
+            hide_index=True, width="stretch",
+            column_config={
+                "节ID": None,
+                "小节标题": st.column_config.TextColumn("小节标题", help="可直接修改标题；新增小节请在表尾空行填写", width="large"),
+                "页数": st.column_config.NumberColumn("页数（留空自动分配）", min_value=0.5, max_value=200.0, step=0.5,
+                                                     help="留空则按章节分值/经验权重自动分配；手工页数合计不能超过本章分配页数"),
+                "本节方向": st.column_config.TextColumn("本节方向（可手填，生成正文时优先执行）", width="large"),
+            })
+        _old_sec_map = {str(x.get("id")): x for x in _old_children}
+        _new_children = []
+        _used_sec_ids = set()
+        _dirs_changed = False
+        for _r in _edited_sec.to_dict("records"):
+            _uid = str(_r.get("节ID") or "").strip()
+            if _uid.lower() == "nan":
+                _uid = ""
+            _utitle = str(_r.get("小节标题") or "").strip()
+            if _utitle.lower() == "nan":
+                _utitle = ""
+            if not _uid and not _utitle:
+                continue
+            _pg_raw = _r.get("页数")
+            try:
+                _pg_new = float(_pg_raw) if _pg_raw not in (None, "") and not pd.isna(_pg_raw) else None
+            except Exception:
+                _pg_new = None
+            if _pg_new is not None and _pg_new <= 0:
+                _pg_new = None
+            if _uid and _uid in _old_sec_map:
+                _uobj = copy.deepcopy(_old_sec_map[_uid])
+                _old_title = str(_uobj.get("title") or "")
+                _uobj["title"] = _utitle
+                _uobj["id"] = _uid
+                if _pg_new is not None:
+                    _uobj["pages"] = round(_pg_new, 2)
+                else:
+                    _uobj.pop("pages", None)
+                if _utitle != _old_title:
+                    _uobj["weight"] = round(kb.experience_unit_weight(_utitle, project.get("project_type") or ""), 2)
+            else:
+                _uid = "u_" + uuid.uuid4().hex[:8]
+                _uobj = {"id": _uid, "title": _utitle or "新增小节（请修改标题）",
+                         "weight": round(kb.experience_unit_weight(_utitle, project.get("project_type") or ""), 2)}
+                if _pg_new is not None:
+                    _uobj["pages"] = round(_pg_new, 2)
+            if _uid in _used_sec_ids:
+                continue
+            _used_sec_ids.add(_uid)
+            _new_children.append(_uobj)
+            # 本节方向与上方写作方向工作台共用同一份保存
+            _dtxt = str(_r.get("本节方向") or "").strip()
+            if _dtxt.lower() == "nan":
+                _dtxt = ""
+            _dkey = f"u_{_uid}"
+            _old_dtxt = str(_dirs.get(_dkey, "") or "").strip()
+            if _dtxt != _old_dtxt:
+                _dirs_changed = True
+                if _dtxt:
+                    _dirs[_dkey] = _dtxt
+                else:
+                    _dirs.pop(_dkey, None)
+        # 被删除的小节同时清理其小节方向
+        for _old_uid in _old_sec_map:
+            if _old_uid not in _used_sec_ids and _dirs.pop(f"u_{_old_uid}", None) is not None:
+                _dirs_changed = True
+        if _dirs_changed:
+            project["wr_directions"] = _dirs
+            try:
+                storage.save_directions(STORE_PID, _dirs)
+            except Exception:
+                pass
+        if json.dumps(_old_children, ensure_ascii=False, sort_keys=True) != json.dumps(_new_children, ensure_ascii=False, sort_keys=True):
+            for _c in _draft:
+                if str(_c.get("id")) == str(_sec_ch_id):
+                    _c["children"] = _new_children
+                    break
+            st.session_state[_draft_key] = copy.deepcopy(_draft)
+    else:
+        st.info("当前草稿没有章节；请在上方章节表新增一行并填写章名（自动带一个默认小节）。")
+
+    # 预览（使用草稿构建，但不影响已保存目录；提交后才真正生效）
+    _norm_draft = kb.normalize_outline(_draft)
+    _preview_rows = []
+    if _norm_draft:
+        _preview_plan = kb.build_plan({**project, "outline": _norm_draft}, page_limit=page_limit)
+        for _pch in _preview_plan["chapters"]:
+            for _pu in _pch["units"]:
+                _preview_rows.append({
+                    "章节": f"{_pch['no']} {_pch['title']}",
+                    "编号": _pu["num"], "小节标题": _pu["title"], "页数": fmt_pages(_pu["pages"]),
+                    "目标字数": f"{_pu['chars']:,}", "经验权重": _pu.get("weight", 1.0),
+                    "建议子结构": "；".join(_pu.get("hint", [])[:5]),
+                    "写作要点数": len(_pu["points"]),
+                    "本节方向": "已填写" if str(_dirs.get(f"u_{_pu['id']}", "") or "").strip() else "—",
+                })
+    if _preview_rows:
+        with st.expander("👀 修改后预览（草稿态，点击“完成修改”后才正式生效）", expanded=False):
+            st.dataframe(pd.DataFrame(_preview_rows), hide_index=True, width="stretch")
+
+    _dirty_now = outline_is_dirty(STORE_PID)
+    if _dirty_now:
+        st.warning("✏️ 目录有未提交修改：预览已按新目录计算，但正文生成与 Word 导出暂时锁定。请检查后点击下方「✅ 完成修改」。")
+    else:
+        st.success("✅ 当前目录已定稿：可到「⑥ 正文生成」生成正文。")
+    _bc1, _bc2, _bc3 = st.columns([1.3, 1, 1.1])
+    _commit_outline = _bc1.button("✅ 完成修改", type="primary", key=f"outline_commit_{pid_key}", width="stretch")
+    _discard_outline = _bc2.button("↩️ 放弃未保存修改", key=f"outline_discard_{pid_key}", disabled=not _dirty_now, width="stretch")
+    _can_reset_default = pid_key in [p.get("id") for p in kb.PROJECTS]
+    _reset_outline = _bc3.button("🔄 恢复预置默认目录", key=f"outline_reset_{pid_key}",
+                                 disabled=not _can_reset_default, width="stretch")
+    if _commit_outline:
+        _errs = []
+        _nd = kb.normalize_outline(_draft)
+        if not _nd:
+            _errs.append("至少保留1章，且每章至少保留1个小节。")
+        for _ci, _c in enumerate(_draft, 1):
+            if not str(_c.get("title") or "").strip():
+                _errs.append(f"第{_ci}章名称为空，请填写。")
+            _kids = _c.get("children") or []
+            if not _kids:
+                _errs.append(f"第{_ci}章「{_c.get('title') or '未命名'}」没有小节，至少保留1个小节。")
+            for _si, _u in enumerate(_kids, 1):
+                if not str(_u.get("title") or "").strip():
+                    _errs.append(f"第{_ci}章第{_si}个小节标题为空，请填写。")
+        if len(_nd) != len([c for c in _draft if str(c.get("title") or "").strip()]):
+            _errs.append("存在空章节或没有有效小节的章节，请删除或补全后再完成修改。")
+        _chk_plan = kb.build_plan({**project, "outline": _nd}, page_limit=page_limit) if _nd else {"chapters": []}
+        for _pch in _chk_plan.get("chapters", []):
+            _fixed = sum(float(_u.get("manual_pages") or 0) for _u in _pch["units"])
+            if _fixed > float(_pch["pages"]) + 0.01:
+                _errs.append(f"第{_pch['no']}章手工指定的小节页数合计 {fmt_pages(_fixed)} 页，超过本章分配页数 {fmt_pages(_pch['pages'])} 页；请调小小节页数或留空自动分配。")
+        if _errs:
+            st.error("目录校验未通过：\n" + "\n".join("· " + e for e in _errs))
+        else:
+            # 章写作方向键按章节 id 从旧编号迁移到新编号，避免增删/重排后方向串章
+            _old_plan_ch = plan.get("chapters") or []
+            _old_no_by_id = {str(c.get("id")): str(c.get("no")) for c in _old_plan_ch}
+            # 先基于旧方向快照重建章方向（避免章节互换/重排时 pop 覆盖串章），小节方向按 id 保留
+            _dirs_old_snapshot = dict(_dirs)
+            _dirs_new = {k: v for k, v in _dirs_old_snapshot.items() if not str(k).startswith("ch_")}
+            for _ni, _nch in enumerate(_nd, 1):
+                _oid = str(_nch.get("id"))
+                _oldno = _old_no_by_id.get(_oid)
+                _mv = _dirs_old_snapshot.get(f"ch_{_oldno}") if _oldno else None
+                if _mv:
+                    _dirs_new[f"ch_{_ni}"] = _mv
+            _valid_uids = {str(_u["id"]) for _c in _nd for _u in _c.get("children", [])}
+            for _k in list(_dirs_new.keys()):
+                if str(_k).startswith("u_") and str(_k)[2:] not in _valid_uids:
+                    _dirs_new.pop(_k, None)
+            _dirs.clear()
+            _dirs.update(_dirs_new)
+            project["wr_directions"] = _dirs
+            try:
+                storage.save_directions(STORE_PID, _dirs)
+            except Exception:
+                pass
+            project["outline"] = _nd
+            try:
+                storage.save_outline(STORE_PID, _nd)
+            except Exception:
+                pass
+            st.session_state[_OUTLINE_DRAFT_KEY] = copy.deepcopy(_nd)
+            st.session_state[_OUTLINE_BASE_KEY] = _canon_outline(_nd)
+            for _k in list(st.session_state.keys()):
+                if str(_k).startswith((f"outline_ch_editor_{STORE_PID}", f"outline_sec_editor_{STORE_PID}")):
+                    st.session_state.pop(_k, None)
+            st.success(f"✅ 目录修改已生效：共 {len(_nd)} 章、{sum(len(c['children']) for c in _nd)} 节。正文生成已解锁，可到⑥正文生成继续写。")
+            st.rerun()
+    if _discard_outline:
+        _fresh = kb.outline_from_plan(kb.build_plan(project, page_limit=page_limit))
+        st.session_state[_OUTLINE_DRAFT_KEY] = copy.deepcopy(_fresh)
+        for _k in list(st.session_state.keys()):
+            if str(_k).startswith((f"outline_ch_editor_{STORE_PID}", f"outline_sec_editor_{STORE_PID}")):
+                st.session_state.pop(_k, None)
+        st.rerun()
+    if _reset_outline and _can_reset_default:
+        _default_proj = kb.get_project(pid_key)
+        if _default_proj:
+            _def_plan = kb.build_plan(_default_proj, page_limit=page_limit)
+            _def_outline = kb.outline_from_plan(_def_plan)
+            st.session_state[_OUTLINE_DRAFT_KEY] = copy.deepcopy(_def_outline)
+            for _k in list(st.session_state.keys()):
+                if str(_k).startswith((f"outline_ch_editor_{STORE_PID}", f"outline_sec_editor_{STORE_PID}")):
+                    st.session_state.pop(_k, None)
+            st.warning("已把草稿恢复为预置默认目录（尚未生效）；请点击「✅ 完成修改」应用，或点「放弃未保存修改」取消。")
+            st.rerun()
+    st.caption("说明：章节页数仍按评分分值占比自动分配；章内小节页数留空时按经验权重自动分配，手工填写则优先采用。已有正文按稳定小节ID保存，修改标题/顺序/新增章节不会丢失正文；被删除小节的正文不再参与生成与导出。")
 
     st.download_button("⬇️ 下载目录与页数分配 CSV",
                        dfp.to_csv(index=False).encode("utf-8-sig"),
@@ -1413,12 +1766,13 @@ with t_plan:
                            file_name=f"{project['short']}_章节写作方向.txt", mime="text/plain")
 
 # --------------------------------------------------------------------------- #
-# ⑤ 正文生成（逐节生成 + 断点续跑）
+# ⑥ 正文生成（逐节生成 + 断点续跑）
 # --------------------------------------------------------------------------- #
 with t_gen:
     st.markdown("#### 正文生成（分批生成 · 每节落盘 · 断点续跑）")
     cfg = get_api_cfg()
-    llm_on = bool(cfg["api_key"] and cfg["base_url"] and cfg["model"])
+    _outline_dirty_gen = outline_is_dirty(STORE_PID)
+    llm_on = bool(cfg["api_key"] and cfg["base_url"] and cfg["model"]) and not _outline_dirty_gen
     all_units = [(ch, u) for ch in plan["chapters"] for u in ch["units"]]
     total_u = len(all_units)
 
@@ -1440,7 +1794,9 @@ with t_gen:
     m3.metric("折合页数（估算）", f"{est_pages:.1f} / {plan['page_limit']:g}")
     tier_active = bool(llm_on and cfg.get("tier_enabled", True) and cfg.get("fast_model")
                        and cfg.get("fast_model") != cfg.get("model"))
-    if not llm_on:
+    if _outline_dirty_gen:
+        mode_label = "目录待完成修改（暂不可生成）"
+    elif not llm_on:
         mode_label = "未配置接口（不可生成）"
     elif tier_active:
         mode_label = f"分层 · {cfg['model']}（主） + {cfg['fast_model']}（轻）"
@@ -1448,7 +1804,10 @@ with t_gen:
         mode_label = f"大模型 · {cfg['model']}"
     m4.metric("生成模式", mode_label)
 
-    if not llm_on:
+    if _outline_dirty_gen:
+        st.error("⚠️ 目录有未提交修改，正文生成已暂时锁定。请先到「④ 目录与页数」下方点击「✅ 完成修改」（或点「放弃未保存修改」取消草稿），"
+                 "确认目录定稿后再生成正文，避免旧目录返工。")
+    elif not llm_on:
         st.error("尚未配置大模型接口，不能生成小节正文。请先在左侧「⚙️ 大模型接口设置」填写接口地址、模型名称和接口密钥；"
                  "目录、配页、资源表、导出与体检功能仍可使用。")
     elif tier_active:
@@ -1949,38 +2308,295 @@ with t_gen:
                             pass
 
 # --------------------------------------------------------------------------- #
-# ⑥ 资源与进度
+# ⑤ 资源与进度（v1.16：可编辑资源表 + 施工平面图上传 + 危大AI复核）
 # --------------------------------------------------------------------------- #
 with t_res:
     st.markdown("#### 施工资源计划与进度横道图")
-    st.caption("以下表格按本工程建筑面积、单体数量自动折算生成，导出 Word 时自动插入对应小节（如“拟投入本工程的主要施工设备表”“主要施工资源配置”“危大工程安全管理措施”等）。")
+    st.caption("以下设备、仪器、劳动力、目标表均支持直接增删改行，修改自动保存到当前工作区，导出 Word 时优先采用你的版本；危大工程表可调用 AI 小 Agent 复核。")
 
-    st.markdown("##### 1. 拟投入本工程的主要施工设备表")
-    mech = tables.mech_table(project)
-    df_mech = pd.DataFrame(mech["rows"], columns=mech["columns"])
-    st.dataframe(df_mech, hide_index=True, width="stretch", height=300)
+    _cfg_res = get_api_cfg()
+    _res_llm_on = bool(_cfg_res["api_key"] and _cfg_res["base_url"] and _cfg_res["model"])
 
-    st.markdown("##### 2. 拟配备本工程的试验和检测仪器设备表")
-    inst = tables.instrument_table(project)
-    df_inst = pd.DataFrame(inst["rows"], columns=inst["columns"])
-    st.dataframe(df_inst, hide_index=True, width="stretch", height=300)
+    # ============ 1. 施工平面布置图上传与 AI 解读 ============
+    st.markdown("##### 1. 施工平面布置图上传与 AI 识别（DWG / DXF / PDF / CAD 文字包 ZIP）")
+    _pd = project.get("plan_drawing") or {}
+    st.caption("技术标需要施工总平面布置图作为施工部署依据。推荐上传：总平面布置图（含图签、指北针、出入口、场内道路、加工区/堆场、临设、塔吊、临水临电、消防）/ 单体平面图；"
+               "AI 会先给总概况和布置说明，再列出需要你确认的问题，回答后重新解读，结果自动进入相关章节正文。")
+    with st.expander("📤 上传平面图 / 查看解析与 AI 问答", expanded=not bool(_pd)):
+        _up_plans = st.file_uploader(
+            "上传施工平面布置图文件（可多选；图片截图无法自动识别文字，请转 PDF 或使用 CAD 文字包 ZIP）",
+            type=["pdf", "dwg", "dxf", "zip", "txt"], accept_multiple_files=True,
+            key=f"plan_upload_{pid_key}")
+        _pd_notes = st.text_area(
+            "图纸补充说明 / 现场条件（推荐填写：场地形状、周边道路、拟设出入口、可用临设位置、塔吊位置、临水临电接入点、需注意的周边建筑/管线等）",
+            value=str(_pd.get("extra_notes") or ""), height=100, key=f"plan_notes_{pid_key}",
+            placeholder="例如：场地南侧为城市主干道，设1个主出入口和1个次出入口；北侧有一栋既有教学楼距基坑约8m；施工临设拟布置在场地东侧空地……")
+        _pc1, _pc2, _pc3 = st.columns([1, 1.25, 0.8])
+        _parse_plan_click = _pc1.button("📐 解析上传文件", key=f"parse_plan_{pid_key}", width="stretch",
+                                        disabled=not bool(_up_plans))
+        _ai_plan_click = _pc2.button("🤖 AI 识别并生成布置要点", key=f"ai_plan_{pid_key}", width="stretch",
+                                     disabled=not _res_llm_on)
+        _clear_plan_click = _pc3.button("🗑️ 清除平面图数据", key=f"clear_plan_{pid_key}", width="stretch",
+                                        disabled=not bool(_pd))
+        if not _res_llm_on:
+            st.caption("未配置大模型接口：可先上传解析图纸文字；配置接口后点击 AI 识别并生成布置要点与待确认问题。")
+        if _parse_plan_click and _up_plans:
+            with st.spinner("正在解析平面图（PDF/DWG/DXF/CAD文字包）…"):
+                _res_an = plan_drawing.analyze_files([{"name": f.name, "data": f.getvalue()} for f in _up_plans])
+            if not _res_an.get("ok"):
+                st.error("未能从上传文件中解析出图纸文字。请检查文件是否为可提取文字的 PDF/DWG/DXF，或查看下方提示。")
+            for _w in _res_an.get("warnings", []):
+                st.warning(_w)
+            if _res_an.get("ok"):
+                _pd = dict(_pd or {})
+                _pd.update({"analysis": _res_an["analysis"], "files": _res_an.get("files", []),
+                            "warnings": _res_an.get("warnings", []), "extra_notes": _pd_notes})
+                project["plan_drawing"] = _pd
+                try:
+                    storage.save_plan_drawing(STORE_PID, _pd)
+                except Exception:
+                    pass
+                st.success(f"已解析并保存平面图：{len(_res_an.get('files', []))} 个文件、{len((_res_an.get('analysis') or {}).get('sheets', []))} 张图纸。")
+                st.rerun()
+        if _clear_plan_click:
+            project["plan_drawing"] = None
+            try:
+                storage.clear_plan_drawing(STORE_PID)
+            except Exception:
+                pass
+            st.rerun()
 
-    st.markdown("##### 3. 拟投入本工程的劳动力计划表")
-    lab = tables.labor_table(project)
-    df_lab = pd.DataFrame(lab["rows"], columns=lab["columns"])
-    st.dataframe(df_lab, hide_index=True, width="stretch")
+        _pd = project.get("plan_drawing") or _pd or {}
+        _pd_an = _pd.get("analysis") or {}
+        if _pd_an:
+            _pd_overview = _pd_an.get("ai_overview") or drawings.build_overview(_pd_an) or _pd_an.get("summary") or ""
+            if _pd_overview:
+                st.markdown("**📌 图纸总概况（本次上传平面图）**")
+                st.info(_pd_overview)
+            for _w in _pd.get("warnings") or []:
+                st.warning(_w)
+            st.caption("已解析文件：" + "、".join(str(f.get("name", "")) for f in (_pd.get("files") or _pd_an.get("files") or [])[:12]))
+            if _ai_plan_click:
+                if not (_pd_notes.strip() or _pd_an):
+                    st.warning("请先上传平面图并填写补充说明，再让 AI 识别。")
+                else:
+                    with st.spinner("AI 正在识别施工平面布置图并生成布置说明与待确认问题（约20～60秒）…"):
+                        try:
+                            _qa_now = list(_pd.get("qa") or [])
+                            _interp = plan_drawing.ai_interpret(_pd_an, project, _cfg_res, _pd_notes, qa=_qa_now)
+                            _pd["interpretation"] = _interp
+                            _pd["extra_notes"] = _pd_notes
+                            project["plan_drawing"] = _pd
+                            try:
+                                storage.save_plan_drawing(STORE_PID, _pd)
+                            except Exception:
+                                pass
+                            st.success("AI 已完成平面图解读。请查看下方“待确认问题”，补充回答后再点“保存问答并重新解读”，结果会更贴合现场。")
+                            st.rerun()
+                        except Exception as _e:  # noqa
+                            st.error(f"平面图 AI 识别失败：{str(_e)[:260]}")
+        elif _pd_notes.strip() and _ai_plan_click:
+            st.info("未解析到图纸文字，将仅依据你的补充说明让 AI 生成初步布置要点与问题。")
+            with st.spinner("AI 正在根据补充说明生成平面布置要点与待确认问题…"):
+                try:
+                    _interp = plan_drawing.ai_interpret({}, project, _cfg_res, _pd_notes, qa=list(_pd.get("qa") or []))
+                    _pd = dict(_pd or {})
+                    _pd["interpretation"] = _interp
+                    _pd["extra_notes"] = _pd_notes
+                    project["plan_drawing"] = _pd
+                    storage.save_plan_drawing(STORE_PID, _pd)
+                    st.rerun()
+                except Exception as _e:  # noqa
+                    st.error(f"AI 识别失败：{str(_e)[:260]}")
 
-    st.markdown("##### 4. 本工程危大工程清单及管控措施表")
-    hz = tables.hazard_table(project)
-    st.dataframe(pd.DataFrame(hz["rows"], columns=hz["columns"]), hide_index=True, width="stretch")
+        _pd = project.get("plan_drawing") or _pd or {}
+        _interp = _pd.get("interpretation") or {}
+        if isinstance(_interp, dict) and any(_interp.get(k) for k in ("site_overview", "layout_description", "deployment_advice", "logistics_and_access")):
+            st.markdown("**🤖 AI 平面图解读结果**")
+            if _interp.get("site_overview"):
+                st.markdown("**总概况**")
+                st.write(_interp.get("site_overview"))
+            if _interp.get("layout_description"):
+                st.markdown("**施工总平面布置说明**")
+                st.write(_interp.get("layout_description"))
+            if _interp.get("deployment_advice"):
+                st.markdown("**施工部署与流水段建议**")
+                st.write(_interp.get("deployment_advice"))
+            if _interp.get("logistics_and_access"):
+                st.markdown("**场内运输、吊装与交通组织**")
+                st.write(_interp.get("logistics_and_access"))
+            if _interp.get("hazards_focus"):
+                st.markdown("**平面布置相关风险关注**")
+                st.markdown("\n".join("- " + str(x) for x in _interp.get("hazards_focus")[:10]))
+            _questions = [str(q) for q in (_interp.get("questions") or []) if str(q).strip()]
+            _qa_existing = {str(x.get("q")): str(x.get("a") or "") for x in (_pd.get("qa") or []) if isinstance(x, dict)}
+            _ans_inputs = []
+            if _questions:
+                st.markdown("**❓ AI 需要你确认的问题（回答越具体，重解读越准）**")
+                for _qi, _q in enumerate(_questions[:10]):
+                    _qhash = hashlib.md5(_q.encode("utf-8")).hexdigest()[:8]
+                    _aval = st.text_area(f"问题 {_qi + 1}：{_q}", value=_qa_existing.get(_q, ""),
+                                         height=68, key=f"plandwg_ans_{pid_key}_{_qi}_{_qhash}",
+                                         placeholder="请结合现场实际回答；确实不知道可填“待现场核实”")
+                    _ans_inputs.append({"q": _q, "a": _aval})
+            _ans_notes = st.text_area("补充/修正 AI 的布置要点（可选，重解读时生效）",
+                                      value=str(_pd.get("extra_notes") or ""), height=80,
+                                      key=f"plan_notes2_{pid_key}")
+            _rcol1, _rcol2 = st.columns([1.3, 1])
+            if _rcol1.button("💾 保存问答并用新信息重新解读", key=f"replan_{pid_key}", width="stretch",
+                             disabled=not _res_llm_on):
+                _qa_merged = plan_drawing.merge_answers(_pd, _ans_inputs)
+                _pd["qa"] = _qa_merged
+                _pd["extra_notes"] = _ans_notes
+                with st.spinner("AI 正在结合你的回答重新解读平面图…"):
+                    try:
+                        _interp2 = plan_drawing.ai_interpret(_pd_an, project, _cfg_res, _ans_notes, qa=_qa_merged)
+                        _pd["interpretation"] = _interp2
+                        project["plan_drawing"] = _pd
+                        storage.save_plan_drawing(STORE_PID, _pd)
+                        st.success("已保存回答并更新平面图解读，相关章节写作时将自动引用。")
+                        st.rerun()
+                    except Exception as _e:  # noqa
+                        st.error(f"重新解读失败：{str(_e)[:260]}")
+            if _rcol2.button("💾 仅保存我的回答（不重新解读）", key=f"save_plan_qa_{pid_key}", width="stretch"):
+                _pd["qa"] = plan_drawing.merge_answers(_pd, _ans_inputs)
+                _pd["extra_notes"] = _ans_notes
+                project["plan_drawing"] = _pd
+                storage.save_plan_drawing(STORE_PID, _pd)
+                st.success("已保存回答，下次生成正文时会作为已确认现场条件引用。")
+        elif _pd and not _res_llm_on:
+            st.caption("已保存图纸解析结果；配置大模型接口后可点击「AI 识别并生成布置要点」。")
+
+    # ============ 2~5. 可编辑资源表与进度横道图 ============
+    def _clean_cell(v):
+        try:
+            if v is None or (isinstance(v, float) and pd.isna(v)):
+                return ""
+        except Exception:
+            pass
+        if hasattr(v, "item"):
+            try:
+                v = v.item()
+            except Exception:
+                pass
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        return v
+
+    def _rows_from_df(df):
+        rows = []
+        for r in df.astype(object).where(pd.notna(df), "").values.tolist():
+            rows.append([_clean_cell(x) for x in r])
+        return rows
+
+    def _render_resource_editor(key: str, title_md: str, default_getter, height: int = 360):
+        _default = default_getter(project)
+        _spec = tables.get_table(project, key)
+        _cols = _spec["columns"]
+        _df = pd.DataFrame(_spec["rows"], columns=_cols)
+        _cfg_cols = {}
+        if _cols and _cols[0] == "序号":
+            _cfg_cols[_cols[0]] = st.column_config.NumberColumn("序号", disabled=True, width="small")
+        _edited = st.data_editor(
+            _df, key=f"res_editor_{pid_key}_{key}", num_rows="dynamic", hide_index=True,
+            width="stretch", height=height, column_config=_cfg_cols or None)
+        _edited_rows = _rows_from_df(_edited)
+        for _i, _row in enumerate(_edited_rows):
+            if _cols and _cols[0] == "序号" and str(_row[0]).strip() == "":
+                _row[0] = _i + 1
+        _cur_rows = _rows_from_df(_df)
+        if json.dumps(_edited_rows, ensure_ascii=False, sort_keys=True) != json.dumps(_cur_rows, ensure_ascii=False, sort_keys=True):
+            _ct = dict(project.get("custom_tables") or {})
+            _ct[key] = {"columns": _cols, "rows": _edited_rows}
+            project["custom_tables"] = _ct
+            try:
+                storage.save_tables(STORE_PID, _ct)
+            except Exception:
+                pass
+        if (project.get("custom_tables") or {}).get(key) is not None and st.button(
+                "↺ 恢复本表默认内容", key=f"res_reset_{pid_key}_{key}"):
+            _ct = dict(project.get("custom_tables") or {})
+            _ct.pop(key, None)
+            project["custom_tables"] = _ct
+            try:
+                storage.save_tables(STORE_PID, _ct)
+            except Exception:
+                pass
+            st.session_state.pop(f"res_editor_{pid_key}_{key}", None)
+            st.rerun()
+        return _spec, _edited_rows
+
+    st.markdown("##### 2. 拟投入本工程的主要施工设备表（可直接增删改行）")
+    st.caption("双击单元格修改；表格底部空行可直接新增设备，选中行可按 Delete 删除。修改自动保存，导出 Word 时使用此版本。")
+    _spec_mech, _ = _render_resource_editor("mech", "mech", tables.mech_table, height=330)
+
+    st.markdown("##### 3. 拟配备本工程的试验和检测仪器设备表（可直接增删改行）")
+    st.caption("试验检测仪器应覆盖测量、材料试验、结构检测、电气检测等；可按项目实际删减或增加。")
+    _spec_inst, _ = _render_resource_editor("instruments", "instruments", tables.instrument_table, height=310)
+
+    st.markdown("##### 4. 拟投入本工程的劳动力计划表（可直接增删改行）")
+    st.caption("按施工阶段填列各工种人数；新增工种请在表尾空行填写工种名称和各阶段人数。")
+    _spec_lab, _ = _render_resource_editor("labor", "labor", tables.labor_table, height=400)
 
     st.markdown("##### 5. 施工进度计划横道图")
     st.caption(f"总工期 {project.get('duration_days', '—')} 日历天；横轴为累计天数刻度（黑色实心条为工作时段）。")
-    st.html(tables.gantt_html(project)) if hasattr(st, "html") else st.markdown(tables.gantt_html(project), unsafe_allow_html=True)
+    try:
+        st.html(tables.gantt_html(project))
+    except Exception:
+        st.markdown(tables.gantt_html(project), unsafe_allow_html=True)
 
-    st.markdown("##### 6. 项目目标分解及考核表")
-    tg = tables.target_table(project)
-    st.dataframe(pd.DataFrame(tg["rows"], columns=tg["columns"]), hide_index=True, width="stretch")
+    st.markdown("##### 6. 项目目标分解及考核表（可直接编辑）")
+    _spec_tg, _ = _render_resource_editor("targets", "targets", tables.target_table, height=260)
+
+    # ============ 7. 危大工程清单 + AI 小 Agent 复核 ============
+    st.markdown("##### 7. 本工程危大工程与超危大工程清单及管控措施表")
+    st.caption("平台已内置住建部令第37号、建办质〔2018〕31号、2024版重大事故隐患判定标准、建办质〔2024〕63号严重缺陷清单等规则；"
+               "规则初筛对参数不明的房建常见危大项会列出“预控项”并给出待核实问题。点击 AI 小 Agent 复核可进一步查漏补缺，结果保存并用于正文与导出。")
+    _haz_saved = project.get("hazards_ai") or {}
+    _hc1, _hc2 = st.columns([1.3, 1])
+    if _hc1.button("🤖 危大识别小Agent复核（结合37号令/31号文/2024隐患标准/63号缺陷清单）",
+                   key=f"haz_ai_{pid_key}", width="stretch", disabled=not _res_llm_on):
+        with st.spinner("危大识别小 Agent 正在结合项目规模、图纸、清单与法规规则库复核…"):
+            try:
+                _haz_res = hazard_agent.run_ai_agent(project, project.get("boq"), _cfg_res)
+                project["hazards_ai"] = _haz_res
+                try:
+                    storage.save_hazards_ai(STORE_PID, _haz_res)
+                except Exception:
+                    pass
+                st.success(f"危大识别小 Agent 复核完成：共识别 {len(_haz_res.get('hazards', []))} 项（AI补充 {_haz_res.get('ai_item_count', 0)} 条），已保存并应用。")
+                st.rerun()
+            except Exception as _e:  # noqa
+                st.error(f"危大识别小 Agent 执行失败：{str(_e)[:260]}")
+    if _hc2.button("↺ 仅使用规则版（清除AI复核结果）", key=f"haz_ai_clear_{pid_key}", width="stretch",
+                   disabled=not bool(_haz_saved)):
+        project["hazards_ai"] = None
+        try:
+            storage.clear_hazards_ai(STORE_PID)
+        except Exception:
+            pass
+        st.rerun()
+    if _haz_saved:
+        st.success(f"当前采用 AI 小 Agent 复核结果（模型：{_haz_saved.get('model', '—')}，共 {len(_haz_saved.get('hazards', []))} 项）。")
+        if _haz_saved.get("notes"):
+            st.caption("AI 识别说明：" + str(_haz_saved.get("notes"))[:600])
+        if _haz_saved.get("major_hazards"):
+            with st.expander("🔎 2024版重大事故隐患重点排查项（AI 结合本工程生成）", expanded=False):
+                st.dataframe(pd.DataFrame(_haz_saved.get("major_hazards") or []), hide_index=True, width="stretch")
+    if not _res_llm_on:
+        st.caption("未配置大模型接口：当前显示规则识别（含预控项）；配置接口后可点 AI 小 Agent 复核。")
+    _hz = tables.hazard_table(project)
+    st.dataframe(pd.DataFrame(_hz["rows"], columns=_hz["columns"]), hide_index=True, width="stretch")
+    if _hz.get("rows"):
+        with st.expander("🔧 规则/复核依据与待确认参数清单", expanded=False):
+            for _h in hazard_agent.effective_hazards(project):
+                _qs = _h.get("questions") or []
+                st.markdown(f"- **{_h.get('level','')}｜{_h.get('name','')}**（{_h.get('confidence','规则识别')}）" +
+                            (f"｜待核实：{'；'.join(_qs[:3])}" if _qs else ""))
+                if _h.get("evidence"):
+                    st.caption("依据：" + str(_h.get("evidence"))[:260])
+    # 兼容：把当前资源表规格暴露给后续（如有需要）
+    _ = (_spec_mech, _spec_inst, _spec_lab, _spec_tg)
 
 # --------------------------------------------------------------------------- #
 # ⑦ 暗标体检与导出
@@ -2018,6 +2634,66 @@ with t_check:
     total_u = sum(len(ch["units"]) for ch in plan["chapters"])
     st.caption(f"当前已生成 {filled}/{total_u} 小节；导出前会自动检查完整性：缺节时阻止导出并自动补全缺失小节，"
                "补齐并生成完整 Word 后才清理缓存。" + export_tip)
+
+    _outline_dirty_check = outline_is_dirty(STORE_PID)
+    if _outline_dirty_check:
+        st.error("⚠️ 目录有未提交修改：为避免按旧目录导出缺章/错章 Word，导出功能暂时锁定。请先到「④ 目录与页数」点击「✅ 完成修改」（或点「放弃未保存修改」取消草稿）。")
+
+    # ===== v1.16 法律法规与标准规范编号核验（工标网目录） =====
+    with st.expander("🧭 法律法规与标准规范编号核验（先核对再导出，避免编号年份/名称写错）", expanded=False):
+        st.caption("平台已内置常用法律法规与33条工程标准规范核验目录（对照工标网 f.csres.com 整理）；"
+                   "下表自动扫描当前已生成正文中引用的规范名称与编号，标出“通过 / 需修正 / 未收录（待人工核验） / 待补充编号”。"
+                   "需修正项目建议直接按“建议写法”修改正文，或在写作方向中提示 AI 使用核验目录中的准确编号。")
+        _std_rows, _std_sum = standards.verify_sections(sections)
+        _sm1, _sm2, _sm3, _sm4 = st.columns(4)
+        _sm1.metric("核验通过", int(_std_sum.get("通过", 0)))
+        _sm2.metric("需修正", int(_std_sum.get("需修正", 0)))
+        _sm3.metric("待补充编号", int(_std_sum.get("待补充编号", 0)))
+        _sm4.metric("未收录待人工", int(_std_sum.get("未收录（待人工核验）", 0)))
+        if _std_rows:
+            _uname = {u["id"]: f"{u['num']}{u['title']}" for ch in plan["chapters"] for u in ch["units"]}
+            _std_df = pd.DataFrame([{
+                "小节": _uname.get(str(r.get("小节", "")), str(r.get("小节", ""))),
+                "核验结果": r.get("核验结果", ""),
+                "原文写法": r.get("原文", ""),
+                "建议写法": r.get("建议写法", ""),
+                "原文名称": r.get("原文名称", ""),
+                "目录名称": r.get("目录名称", ""),
+                "说明": r.get("说明", ""),
+                "工标网核验": r.get("工标网链接", ""),
+            } for r in _std_rows])
+            st.dataframe(_std_df, hide_index=True, width="stretch",
+                         column_config={"工标网核验": st.column_config.LinkColumn("工标网核验", display_text="打开查询")})
+            _bad_std = _std_df[_std_df["核验结果"].astype(str) != "通过"]
+            if not _bad_std.empty:
+                st.warning(f"发现 {len(_bad_std)} 处规范引用需要关注；优先修改“需修正”和“待补充编号”，"
+                           "“未收录待人工”为平台目录未覆盖，请点击工标网核验确认现行有效性。")
+        else:
+            st.caption("当前已生成正文中暂未检测到带编号的标准规范引用（生成或粘贴正文后会自动扫描）。")
+        _lc1, _lc2 = st.columns([1.4, 1])
+        _lk_q = _lc1.text_input("输入标准编号或名称到工标网在线查询", value="", placeholder="例如：GB 50242-2002 或 给水排水管道工程施工及验收规范",
+                                key=f"csres_q_{pid_key}")
+        _lk_click = _lc2.button("🌐 到工标网在线查询", key=f"csres_btn_{pid_key}", width="stretch", disabled=not _lk_q.strip())
+        if _lk_q.strip():
+            import urllib.parse as _up
+            _lk_direct = "http://f.csres.com/s.jsp?keyword=" + _up.quote(standards.norm_code(_lk_q.strip()))
+            st.markdown(f"[🔗 在工标网直接打开「{_lk_q.strip()}」查询结果]({_lk_direct})")
+        if _lk_click and _lk_q.strip():
+            with st.spinner("正在连接工标网查询…"):
+                try:
+                    _lk_rows = standards.lookup_csres(_lk_q.strip())
+                    st.session_state[f"csres_res_{pid_key}"] = {"q": _lk_q.strip(), "rows": _lk_rows, "err": ""}
+                except Exception as _e:  # noqa
+                    st.session_state[f"csres_res_{pid_key}"] = {"q": _lk_q.strip(), "rows": [], "err": str(_e)[:260]}
+        _lk_saved = st.session_state.get(f"csres_res_{pid_key}")
+        if isinstance(_lk_saved, dict):
+            if _lk_saved.get("err"):
+                st.warning("在线查询未成功：" + str(_lk_saved.get("err")) + "。可点击上方工标网链接手动查询核对。")
+            elif _lk_saved.get("rows"):
+                st.dataframe(pd.DataFrame(_lk_saved["rows"]), hide_index=True, width="stretch")
+            else:
+                st.info("工标网未返回匹配标准（可能编号写法不同或页面结构变化），请点击上方工标网链接手动核对。")
+        st.caption("说明：工标网在线查询依赖运行环境外网连接；若云端无法访问，平台仍按内置已核验目录校验，并给出工标网人工核验链接。")
 
     export_pending_note_key = f"export_pending_note_{pid_key}"
     _ex_note = str(st.session_state.get(export_pending_note_key) or "")
@@ -2126,6 +2802,12 @@ with t_check:
     def _run_export():
         """完整性预检 → 自动补缺 → 生成 Word → 审标 → 转 PDF 核对页数（最多3轮压缩重转）→ 通过才清理缓存。"""
         st.session_state.pop(export_pending_note_key, None)
+        if outline_is_dirty(STORE_PID):
+            st.session_state[export_pending_key] = False
+            st.session_state[export_pending_note_key] = (
+                "❌ 目录有未提交修改，已阻止导出。请先到「④ 目录与页数」点击「✅ 完成修改」（或放弃未保存修改）后再导出。")
+            st.rerun()
+            return
         try:
             _diag, filled_now = _merge_all_sources()
             missing = _missing_units(sections)
@@ -2257,8 +2939,10 @@ with t_check:
             st.rerun()
 
     c_ex1, c_ex2 = st.columns([1, 1.2])
-    _btn_clicked = c_ex1.button(btn_label, type="primary", width="stretch", disabled=running)
-    if running:
+    _btn_clicked = c_ex1.button(btn_label, type="primary", width="stretch", disabled=(running or _outline_dirty_check))
+    if _outline_dirty_check:
+        c_ex1.caption("⚠️ 目录有未提交修改，已锁定导出；请先到④目录与页数点击「完成修改」。")
+    elif running:
         c_ex1.caption("⏳ 正文仍在生成或自动补全中，完成后才可导出，避免导出缺节标书。")
     if _btn_clicked:
         _run_export()
@@ -2274,7 +2958,7 @@ with t_check:
                 f"❌ 自动补全后仍缺少 {len(_missing_auto)} 节正文（{'、'.join(_names)}"
                 + (" 等" if len(_missing_auto) > 8 else "") +
                 "），已停止自动导出并保留全部缓存与本地成品快照，未删除。"
-                "请到「⑤ 正文生成」查看失败原因（如接口限流、余额、超时），修复后点「继续生成剩余」补齐，再生成 Word。")
+                "请到「⑥ 正文生成」查看失败原因（如接口限流、余额、超时），修复后点「继续生成剩余」补齐，再生成 Word。")
             st.rerun()
 
     docx_bytes = st.session_state.get(f"docx_{pid_key}")
@@ -2546,21 +3230,41 @@ with t_case:
 # ⑨ 平台说明
 # --------------------------------------------------------------------------- #
 with t_about:
-    st.markdown("#### 平台定位与工作流")
+    st.markdown("#### 平台定位与工作流（v1.16）")
     st.markdown("""
-本平台把《AI 应用成果征集表——技术标编制及施工方案审核应用》中的 7 步人工编制流程，拆成可执行的模块，
-并把三套真实招标文件（河北金融学院学生宿舍一标段·暗标、河北交通职业技术学院二标段·工程总承包暗标、广元市启明星危险废物渣场地下水污染综合防治工程·明标）的评分办法、编制要求、工程量清单与样本目录内置为“知识底座”。
+本平台把《AI 应用成果征集表——技术标编制及施工方案审核应用》中的 7 步人工编制流程拆成可执行模块，并把三套真实招标文件的评分办法、编制要求、工程量清单与样本目录内置为“知识底座”。
+v1.16 重点升级：目录与小节可自由增删改并需“完成修改”后写正文；资源与进度表可编辑并新增施工平面图上传与 AI 问答；危大工程接入小 Agent 与住建部法规规则库；增加标准规范核验与资料助手。
 """)
     flow = pd.DataFrame([
-        ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：自动识别页数限制、暗标/明标规则、评分项、清单项；解析施工图 PDF 得到图纸目录、专业构成、设计参数，并可提炼图纸会审要点"),
-        ("2. 依据评审项生成目录，按分值分配页数", "④ 目录与页数：按评分分值占比自动配页、折算目标字数，逐章展开二级目录"),
-        ("3. 自动输出机械、仪器、劳动力表格及进度图", "⑥ 资源与进度：按项目类型（房建/环境修复）折算资源表、危大工程清单、进度横道图、目标分解表"),
-        ("4. 按目录分块生成标书正文，人工审核微调", "⑤ 正文生成：必须配置大模型接口后逐小节生成正文（自动注入图纸要点、章节写作方向与案例知识库要点）；支持单 Key 模型分层提速（核心方案/技术类用主模型、通用管理类用 doubao-seed-2-0-mini-260428 轻量模型，失败自动降级，实时统计 token 与估算费用）；按篇幅智能分批（短节5节/常规4节/长节3节）+ 2~4 路并发，失败小节自动后置补跑一轮；逐节落盘自动续跑，断线/刷新/重启后只补未生成小节；支持在线编辑、备份恢复与可选 GitHub 私有仓库临时云备份"),
-        ("5. 大篇幅标书扩展三、四级目录分块生成", "⑤ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展"),
-        ("6. 暗标格式与内容一致性质检", "⑦ 审标：暗标 16 项 / 明标 12 项规则体检，支持上传已有 .docx 审标并自动修正（版式、字体、行距、缩进、对齐、段距、孤行控制、西文换行、空格、中文标点、页眉页脚、目录、暗标身份信息脱敏），输出修正前后对照与复检结果；内容缺失、页数超限保留人工处理提示"),
-        ("7. 导出合规技术标", "⑦ 审标与导出：暗标一键生成暗标合规 Word；明标一键生成含封面、目录、页码的规范 Word；生成 Word 后自动审标并修正；导出成功后自动清理本地与云端分节缓存（默认开启，可关闭），当前会话保留正文快照可重复导出"),
+        ("1. 导入招标文件、工程量清单、施工图，输出编制标准/工程概况", "① 招标解析 / ② 工程量清单 / ③ 图纸分析：识别页数限制、暗标/明标规则、评分项、清单项（按 GB50300 归入单位工程→分部工程，景观/外网并入室外工程）；图纸分析给出“图纸总概况”、六段 AI 提炼、主要参数、危大/超危大与特殊工艺"),
+        ("2. 依据评审项生成目录，按分值分配页数，按经验安排节数", "④ 目录与页数：按分值自动配页折算字数；章和小节可直接增删改，小节可手填页数/本节方向；点击“完成修改”后定稿，未提交时正文生成与导出锁定；写作方向工作台支持手填或 AI 生成"),
+        ("3. 上传施工平面布置图并编写资源与进度计划", "⑤ 资源与进度：上传 PDF/DWG/DXF/CAD 文字包并让 AI 识别施工总平面布置；AI 主动提问关键现场条件，回答后重新解读；设备/仪器/劳动力/目标表可直接增删改行并自动保存；横道图；危大清单支持 AI 小 Agent 复核（37号令、31号文、2024重大隐患标准、63号缺陷清单）"),
+        ("4. 按目录分块生成标书正文，人工审核微调", "⑥ 正文生成：必须配置大模型接口；逐小节生成并注入图纸要点、平面图解读、危大清单、资源表摘要、章节写作方向、案例知识库要点与已核验规范库；支持主/轻量双层模型、智能分批、并发、失败补跑与逐节落盘续跑"),
+        ("5. 大篇幅标书扩展三、四级目录分块生成", "⑥ 正文生成：按“一级章节 → 二级小节”分块生成，小节内使用（1）（2）编号扩展；固定小节 id 保证改动目录不丢已写正文"),
+        ("6. 暗标/明标格式、内容与规范引号质检", "⑦ 审标与导出：暗标/明标规则体检并自动修正；新增法律法规与标准规范编号核验（内置33条标准目录 + 工标网链接/在线查询）；导出前检查缺节并自动补全，失败保留缓存不删除"),
+        ("7. 导出合规技术标并沉淀经验", "⑦ 审标与导出：暗标/明标规范 Word，自动审标修正并转 PDF 核对页数（最多3轮）；⑧ 案例知识库：上传案例 AI 消化入库并与私有仓库同步，写作时按章节自动引用；⑨ 平台说明；⑩ 资料助手：规范查询、资料查阅、润色、格式校对、杂项咨询"),
     ], columns=["原成果流程", "平台对应模块"])
     st.dataframe(flow, hide_index=True, width="stretch")
+
+    st.markdown("#### v1.16 本次升级重点")
+    st.markdown("""
+- **章节目录完全可编辑**：可直接改章名/分值、增删章；按章编辑小节标题/页数/本节方向、增删小节；改完必须点「✅ 完成修改」，未完成修改时正文生成和 Word 导出会暂时锁定，防止旧目录返工。
+- **资源与进度前移**：标签顺序调整为⑤资源与进度 → ⑥正文生成；资源表可增删改行并自动保存，房建/环境类模板大幅扩充，环境类模板大幅扩充。
+- **施工平面图 AI 解读**：支持上传 PDF/DWG/DXF/CAD文字包 ZIP/TXT；AI 给出图纸总概况与总平面布置说明，并主动提出待确认问题（场地出入口、道路、临设、塔吊、临水临电等），回答后可重新解读，结果自动注入施工部署、平面布置等章节正文。
+- **图纸总概况**：③图纸分析在图纸解析摘要与 AI 提炼处均展示总概况（文件/图纸/专业/主要参数/关键词）。
+- **危大工程识别小 Agent**：规则初筛加入房建常见危大“预控项”和待核实参数；AI 小 Agent 结合 37号令、建办质〔2018〕31号、2024版重大事故隐患判定标准、63号严重缺陷清单复核；另有 2024 版重大隐患重点排查项。
+- **法律法规与标准规范核验**：内置核验目录，覆盖 13 部常用法规与 33 条工程标准；⑦审标与导出自动扫描正文并给修正建议与工标网核验链接，可在线查询；正文“编制依据”优先引用核验库。
+- **室外工程归类修正**：景观/室外设施、景观/室外环境、外网工程/室外设施等统一归入“室外工程”单位工程，不再作为独立单位工程。
+- **资料查阅与杂项助手**：新增⑩资料助手，支持规范标准查询、资料查阅、文本润色、格式校对、杂项咨询，并给出新手使用建议。
+- **案例知识库继续增强**：上传案例 AI 消化入库，写作时按项目类型与章节关键词自动召回“可复用要点/高分写法”；案例库与私有仓库同步长期保存。
+- **保留全部既有能力**：暗标严格格式、GB50300 清单层级、多单体分列、PDF 页数三轮校验、断点云端/本地备份与失败保缓存、多人工作区隔离与 SHA 乐观锁。
+""")
+
+    with st.container(border=True):
+        st.markdown("##### 💡 给新手的使用建议（平台内置经验）")
+        for _ti, _tip in enumerate(helper_agent.PLATFORM_TIPS):
+            st.markdown(f"**{_ti + 1}. {_tip['title']}**　{_tip['detail']}")
+            st.caption("为什么：" + _tip["why"])
 
     st.markdown("#### 内置知识与数据")
     col1, col2 = st.columns(2)
@@ -2568,17 +3272,18 @@ with t_about:
         st.markdown(f"""
 - **预置标的 1**：河北金融学院学生宿舍建设项目工程施工一标段（施工总承包，暗标 80 分，页数 ≤150 页，含 1546 条工程量清单项）
 - **预置标的 2**：河北交通职业技术学院栾城校区 5#学生宿舍、1#食堂建设项目工程总承包（二标段）（工程总承包，暗标 100 分，页数 ≤100 页）
-- **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（施工总承包·**明标**，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板）
+- **预置标的 3**：广元市启明星危险废物渣场地下水污染综合防治工程（第二次）施工标段（明标，施工组织设计 24 分 / 9 项评分因素，工期 240 日历天，79 条清单项，环境修复类人材机模板）
 - **知识库**：{len(kb.KNOWLEDGE.get('entries', []))} 类章节写作要点 + 三套样本标书的二级目录结构
-- **案例知识库（v1.15）**：SQLite 本地数据库 + GitHub 私有仓库 `cases/case_library.json` 同步；支持上传招标文件/中标技术标/评分办法/专项方案，AI 自动消化并注入后续同类章节提示词
-- **资源模板**：房建及环境修复两套（施工机械 {len(kb.TEMPLATES.get('mech', []))}+{len(kb.TEMPLATES.get('env_mech', []))} 项、试验检测仪器 {len(kb.TEMPLATES.get('instruments', []))}+{len(kb.TEMPLATES.get('env_instruments', []))} 项、劳动力工种 {len(kb.TEMPLATES.get('labor', []))}+{len(kb.TEMPLATES.get('env_labor', []))} 个、危大工程 {len(kb.TEMPLATES.get('hazards', []))}+{len(kb.TEMPLATES.get('env_hazards', []))} 项）
+- **案例知识库**：SQLite 本地数据库 + GitHub 私有仓库 `cases/case_library.json` 同步；AI 自动消化并注入同类章节
+- **规范核验库**：{len(standards.load_catalog().get('laws', []))} 部法律法规 + {len(standards.load_catalog().get('standards', []))} 条工程标准规范
+- **危大规则库**：{len(hazard_agent.load_rules().get('hazards', []))} 类危大/超危大规则 + {len(hazard_agent.load_rules().get('major_hazards_2024', []))} 类 2024 重大隐患 + 63 号严重缺陷清单
 """)
     with col2:
         st.markdown("""
-- **技术架构**：Streamlit + Python；`pymupdf` 解析 PDF、`python-docx` 读写 Word、`ezdxf` 解析 DXF；DWG 走“云端纯 Python 解析（2004/2007 格式）+ 本地 CAD 小助手 `tools/cad_text_agent`（AutoCAD accoreconsole，任意版本批量提取全文文字）”；大模型走 OpenAI 兼容接口（火山方舟 / DeepSeek / 通义千问 / 智谱等）
+- **技术架构**：Streamlit + Python；`pymupdf` 解析 PDF、`python-docx` 读写 Word、`ezdxf` 解析 DXF；DWG 走“云端纯 Python 解析（2004/2007 格式）+ 本地 CAD 小助手 `tools/cad_text_agent`”；大模型走 OpenAI 兼容接口（兼容 OpenAI 接口，支持火山方舟 / DeepSeek / 通义千问 / 智谱等）
 - **隐私**：接口密钥只保存在当前浏览器会话；本地小助手只在本机运行，不上传、不修改原图纸
 - **部署**：代码在 GitHub，Streamlit Community Cloud 一键部署（主分支 / `app.py`）
-- **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准；明标导出模板可按招标文件“投标文件格式”自行调整；AutoCAD 2010 及以上格式 DWG 请用本地小助手提取文字包（或另存为 DXF / 2004 格式 DWG）后上传
+- **局限**：生成内容需由技术人员审核后方可用于投标；页数为估算值，请以 Word 实际排版为准；明标导出模板可按招标文件“投标文件格式”自行调整；AutoCAD 2010 及以上格式 DWG 请用本地小助手提取文字包（或另存为 DXF / 2004 格式 DWG）；AI 平面图解读依赖上传文件可提取的文字与你补充的现场信息；工标网在线查询依赖运行环境外网连接
 """)
 
     with st.expander("大模型接口配置示例（火山方舟 / DeepSeek）"):
@@ -2597,4 +3302,62 @@ with t_about:
 接口地址: https://dashscope.aliyuncs.com/compatible-mode/v1
 模型名称: qwen-plus""", language="text")
 
-    st.caption("平台版本 v1.15 · 案例知识库与界面升级：新增案例知识库（SQLite + GitHub 私有仓库同步），上传其他招标案例/AI 自动消化/可复用要点自动注入正文；写作方向升级为独立工作台（左侧章节状态 + 右侧编辑）；全站应用蓝色卡片式原型 UI；生成风格改用“稳重严谨/均衡自然/灵活发散”大白话选项；完整保留 v1.14 清单层级/图纸研判/PDF 页数校验、v1.13 工作区隔离与乐观锁、v1.12 自动云恢复、v1.11 进度条/导出补缺/失败保缓存、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
+    st.caption("平台版本 v1.16 · 可编辑目录 + 资源与进度前移 + 可编辑资源表 + 施工平面图上传与 AI 问答 + 图纸总概况 + 危大识别小 Agent + 标准规范核验 + 室外工程归类 + 资料助手；完整保留 v1.15 案例知识库与新 UI、v1.14 图纸研判/PDF页数校验、v1.13 工作区隔离与乐观锁、v1.12 自动云恢复、v1.11 进度条/导出保缓存、v1.8 审标自动修正 · 仅用于内部技术标编制辅助")
+
+# --------------------------------------------------------------------------- #
+# ⑩ 资料助手（规范查询 / 资料查阅 / 杂项处理）
+# --------------------------------------------------------------------------- #
+with t_helper:
+    st.markdown("#### 🧩 资料查阅与杂项助手")
+    st.caption("可以问规范编号、查法规危大要求、润色正文、做格式校对或处理杂项文字。"
+               "「规范标准查询」优先查平台已核验规范目录，无需大模型接口；其他模式需先在左侧配置大模型接口。")
+    _hcfg = get_api_cfg()
+    _hllm_on = bool(_hcfg["api_key"] and _hcfg["base_url"] and _hcfg["model"])
+    _helper_modes = ["规范标准查询", "资料查阅", "文本润色", "格式校对", "杂项咨询"]
+    with st.container(border=True):
+        _hc1, _hc2 = st.columns([1, 2.4])
+        _hmode = _hc1.selectbox("任务类型", _helper_modes, key="helper_mode_sel")
+        _hq = _hc2.text_area("输入问题或需要处理的文字", height=110, key="helper_query",
+                             placeholder="例如：SL/T 631.1-2025 的全称是什么？ / 帮我核对下面这段编制依据的规范编号…… / 把这段施工部署改得更简洁专业……")
+        _hb1, _hb2 = st.columns([1.2, 1.8])
+        _hgo = _hb1.button("🔎 查询 / 处理", type="primary", key="helper_go", width="stretch",
+                           disabled=not _hq.strip() or (not _hllm_on and _hmode != "规范标准查询"))
+        if not _hllm_on and _hmode != "规范标准查询":
+            _hb2.caption("该模式需要大模型接口；可先切到「规范标准查询」（无需接口）。")
+        elif not _hllm_on:
+            _hb2.caption("规范标准查询可离线使用平台核验目录；目录未收录的标准会提示工标网人工核验。")
+        else:
+            _hb2.caption(f"当前模型：{_hcfg.get('model', '—')}；通用问题调用所选模型，规范问题优先返回核验目录。")
+        if _hgo and _hq.strip():
+            with st.spinner("资料助手正在查询/处理…"):
+                try:
+                    _hres = helper_agent.run_helper(_hq.strip(), _hcfg, _hmode)
+                    st.session_state["helper_result"] = {"mode": _hmode, "q": _hq.strip(), "res": _hres,
+                                                         "time": time.strftime("%m-%d %H:%M")}
+                    st.session_state.pop("helper_err", None)
+                except Exception as _he:  # noqa
+                    st.session_state["helper_err"] = str(_he)[:400]
+        if st.session_state.get("helper_err"):
+            st.error("处理失败：" + str(st.session_state["helper_err"]))
+        _hl = st.session_state.get("helper_result") or {}
+        if _hl:
+            st.markdown(f"##### 📌 处理结果（{_hl.get('mode', '')} · {_hl.get('time', '')}）")
+            st.caption("我的问题：" + str(_hl.get("q", ""))[:300])
+            st.text_area("结果（可直接复制）", value=str(_hl.get("res", "")), height=280, key="helper_result_show")
+            if _hl.get("mode") == "文本润色" and str(_hl.get("res", "")).strip():
+                st.download_button("⬇️ 下载润色结果 TXT", str(_hl.get("res", "")).encode("utf-8"),
+                                   file_name=f"润色结果_{time.strftime('%Y%m%d_%H%M')}.txt", mime="text/plain",
+                                   key="helper_res_dl")
+    with st.container(border=True):
+        st.markdown("##### 📖 常见任务怎么用")
+        st.markdown("""
+- **规范标准查询**：输入规范名称、编号或关键词（如“给水排水管道工程施工及验收规范”“GB 50242”），先查平台核验目录；目录未收录会给工标网查询链接或在线查询。
+- **资料查阅**：问法律法规、危大工程管理、施工常识、评分办法理解等；助手优先给结论再给要点，并尽量用通俗语言解释专业术语。
+- **文本润色**：粘贴一段正文，可要求“更简洁/更正式/更有条理/不少于X字”等；结果只作为参考，正式写入请在⑥正文生成中编辑后保存。
+- **格式校对**：粘贴编制依据、目录、表格文字等，快速检查错别字、编号格式、标点与层级；涉及规范编号仍建议到⑦审标与导出做一次批量核验。
+- **杂项咨询**：平台怎么用、流程怎么排、某个页面按钮什么意思等都可以问。
+""")
+    with st.container(border=True):
+        st.markdown("##### 💡 平台给你的新手建议")
+        for _ti, _tip in enumerate(helper_agent.PLATFORM_TIPS):
+            st.markdown(f"- **{_tip['title']}**：{_tip['detail']}")

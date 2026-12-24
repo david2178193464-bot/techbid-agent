@@ -21,7 +21,7 @@ BASE_RULES = """写作规范：
 3. 分段层次使用“（1）……”“（2）……”；每个分条先写观点再写具体做法、参数、频次、责任岗位或验收标准，不得只堆砌口号；
 4. 必须使用【工程概况】【图纸分析要点】【工程量清单】中给出的项目和专业数据，不得编造图纸或清单中没有的数值；数据不确定时用“按设计图纸及专项方案确定”等表述；
 5. 不得输出本节标题，直接从正文第一段开始写；
-6. 不得编造具体规范编号；不能确定编号时写规范名称即可。"""
+6. 不得编造具体规范编号；涉及法律法规、标准规范时必须使用【已核验标准规范库】中的准确名称与编号，库中未收录的只写规范名称不写编号，不得自行改写编号或年份。"""
 
 DARK_RULE = """7. 技术暗标要求：不得出现投标人名称、人员姓名、企业名称、商标、品牌或项目业绩等可识别身份信息，统一用“施工单位”“项目部”“本工程”等表述；全部使用中文标点（，。；：、（）），正文不得含空格（数字、单位、规范编号、型号可用半角）；不得使用加粗、倾斜、下划线等格式。"""
 
@@ -104,13 +104,15 @@ def _special_text(project: dict, limit: int = 10) -> str:
 
 def _hazard_text(project: dict) -> str:
     try:
-        from core import analysis as _an
-        hz = _an.detect_hazards(project)
+        from core import hazard_agent as _ha
+        hz = _ha.effective_hazards(project)
         if not hz:
             return ""
         lines = []
-        for h in hz[:14]:
-            lines.append(f"- {h['level']}｜{h['name']}｜部位：{h['part']}｜判定：{h['trigger']}｜管控：{h['control']}")
+        for h in hz[:22]:
+            conf = h.get("confidence") or ""
+            extra = f"｜识别方式：{conf}" if conf and "预控" in conf else ""
+            lines.append(f"- {h['level']}｜{h['name']}｜部位：{h['part']}｜判定：{h['trigger']}｜管控：{h['control']}{extra}")
         return "\n".join(lines)
     except Exception:
         return ""
@@ -193,14 +195,61 @@ def build_messages(project: dict, chapter: dict, unit: dict, target_chars: int =
     if points:
         lines = "\n".join(f"- {p}" for p in points)
         user.append(f"【写作要点】\n{lines}")
+    # 施工平面布置图 AI 解读（仅相关章节注入）
+    if project.get("plan_drawing"):
+        try:
+            from core import plan_drawing as _pd
+            pctx = _pd.context_for_writer(project.get("plan_drawing"), title, chapter_title, limit=1500)
+            if pctx:
+                user.append("【施工平面布置图AI解读要点】（用于施工部署、总平面布置、临时设施、临水临电、运输吊装、消防等小节；必须与已确认问答保持一致）\n" + pctx)
+        except Exception:
+            pass
+
+    # 资源表要点（已编辑的设备/仪器/劳动力表，确保正文与表格一致）
+    if any(k in title for k in ("资源", "机具", "机械设备", "设备表", "仪器", "劳动力", "施工机械", "试验和检测")):
+        try:
+            from core import tables as _tb
+            briefs = []
+            if any(k in title for k in ("资源", "机具", "机械设备", "设备表", "施工机械")):
+                sp = _tb.get_table(project, "mech")
+                names = [" ".join(str(x) for x in r[1:3]) for r in sp.get("rows", [])[:12]]
+                briefs.append(f"主要施工设备表共{len(sp.get('rows', []))}行，前12项：" + "、".join(names))
+            if any(k in title for k in ("资源", "仪器", "试验和检测", "试验检测")):
+                sp = _tb.get_table(project, "instruments")
+                names = [" ".join(str(x) for x in r[1:3]) for r in sp.get("rows", [])[:10]]
+                briefs.append(f"试验和检测仪器设备表共{len(sp.get('rows', []))}行，前10项：" + "、".join(names))
+            if any(k in title for k in ("资源", "劳动力", "劳动力计划")):
+                sp = _tb.get_table(project, "labor")
+                names = [str(r[0]) for r in sp.get("rows", [])[:18]]
+                briefs.append(f"劳动力计划表共{len(sp.get('rows', []))}行，工种包括：" + "、".join(names))
+            if briefs:
+                user.append("【本工程资源表配置（用户可编辑，正文须与表格保持一致，但不要逐行照抄表格）】\n" + "\n".join(briefs))
+        except Exception:
+            pass
+
+    # 标准规范核验库：写编制依据、法律法规、标准规范、验收标准等小节时注入
+    if any(k in title + chapter_title for k in ("编制依据", "法律", "法规", "标准", "规范", "依据", "验收")):
+        try:
+            from core import standards as _std
+            user.append(_std.catalog_block())
+        except Exception:
+            pass
+
     # 案例知识库：按项目类型 + 章节/小节关键词检索已消化案例的可复用要点（越用越准）
     try:
         from core import case_db as _case_db
-        _cpts = _case_db.points_for_section(
-            project.get("project_type") or project_type(project), title, chapter_title, limit=5)
-        if _cpts:
-            user.append("【案例知识库可复用要点】（来自平台已消化案例，请结合本工程实际借鉴写法与检查要点，不得照抄其他项目名称，不得编造数据）\n"
-                        + "\n".join(f"- {x}" for x in _cpts))
+        _cctx = ""
+        if hasattr(_case_db, "context_for_section"):
+            _cctx = _case_db.context_for_section(
+                project.get("project_type") or project_type(project), title, chapter_title, limit=6)
+        if _cctx:
+            user.append("【案例知识库可复用要点（经验要点）】（来自平台已消化案例库，请结合本工程实际借鉴写法与检查要点，不得照抄其他项目名称，不得编造数据）\n" + _cctx)
+        else:
+            _cpts = _case_db.points_for_section(
+                project.get("project_type") or project_type(project), title, chapter_title, limit=5)
+            if _cpts:
+                user.append("【案例知识库可复用要点】（来自平台已消化案例，请结合本工程实际借鉴写法与检查要点，不得照抄其他项目名称，不得编造数据）\n"
+                            + "\n".join(f"- {x}" for x in _cpts))
     except Exception:
         pass
     extra = []
@@ -451,9 +500,26 @@ def auto_chapter_directions(project: dict, chapter: dict, cfg: dict = None, boq:
             _case_ctx = "\n\n【案例知识库可借鉴写法】\n" + "\n".join(f"- {x}" for x in _cp)
     except Exception:
         pass
+    _extra_ctx = ""
+    try:
+        from core import hazard_agent as _ha
+        _hz = _ha.effective_hazards(project)
+        if _hz and any(k in str(chapter.get("title", "")) for k in ("部署", "平面", "安全", "施工方法", "施工方案", "技术措施")):
+            _extra_ctx += "\n\n【本工程危大/超危大识别】\n" + "\n".join(
+                f"- {h.get('level')}｜{h.get('name')}｜{h.get('part')}" for h in _hz[:15])
+    except Exception:
+        pass
+    if project.get("plan_drawing"):
+        try:
+            from core import plan_drawing as _pd
+            _pctx = _pd.context_for_writer(project.get("plan_drawing"), str(chapter.get("title", "")), str(chapter.get("title", "")), limit=800)
+            if _pctx:
+                _extra_ctx += "\n\n【施工平面图AI解读】\n" + _pctx
+        except Exception:
+            pass
     prompt = (f"你是技术标评审专家。请结合以下项目资料、评分标准和本章小节，梳理本章的针对性写作方向（即评委关注点、必须结合本工程写的内容、容易失分的点）。\n"
               f"【项目综合概况】\n{ov[:3000]}\n\n【本章】{chapter.get('no')}{chapter.get('title')}（{chapter.get('score')}分，{chapter.get('pages')}页）\n{criteria}\n"
-              f"【本章小节】{unit_titles}{_case_ctx}\n\n要求：用“1. ……”“2. ……”列出6～10条，每条一句话、具体可执行，紧扣本工程单体、专业、工程量、特殊工艺、危大工程或项目类型；不要空话，不要Markdown，不要输出标题。")
+              f"【本章小节】{unit_titles}{_case_ctx}{_extra_ctx}\n\n要求：用“1. ……”“2. ……”列出6～10条，每条一句话、具体可执行，紧扣本工程单体、专业、工程量、特殊工艺、危大工程或项目类型；不要空话，不要Markdown，不要输出标题。")
     msgs = [{"role": "system", "content": "你是具有20年评标经验的技术标专家，擅长把项目特点转化为章节写作指令。"},
             {"role": "user", "content": prompt}]
     model, _ = choose_model(cfg, "fast")

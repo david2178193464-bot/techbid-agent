@@ -772,6 +772,132 @@
       "power": "200",
       "capacity": "200kW",
       "use": "抽水泵及修复设备备用电源"
+    },
+    {
+      "name": "液压破碎锤",
+      "model": "HB20G（配PC220）",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "—",
+      "capacity": "冲击能3000J",
+      "use": "硬质渣土及混凝土破碎"
+    },
+    {
+      "name": "抓斗式起重机",
+      "model": "QZ5（5t）",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "—",
+      "capacity": "抓斗0.8m³",
+      "use": "危废渣及污泥抓取装车"
+    },
+    {
+      "name": "密闭罐车",
+      "model": "20t（带自吸泵）",
+      "qty": 2,
+      "scale": "fixed",
+      "power": "—",
+      "capacity": "20t",
+      "use": "渗滤液及污水密闭转运"
+    },
+    {
+      "name": "泥浆罐车",
+      "model": "15m³",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "—",
+      "capacity": "15m³",
+      "use": "泥浆及钻渣外运"
+    },
+    {
+      "name": "高压清洗泵",
+      "model": "HD13/50",
+      "qty": 2,
+      "scale": "fixed",
+      "power": "15",
+      "capacity": "压力50MPa",
+      "use": "设备、车辆及场地冲洗"
+    },
+    {
+      "name": "土壤筛分机",
+      "model": "SF-2000",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "22",
+      "capacity": "20～40m³/h",
+      "use": "污染土壤筛分预处理"
+    },
+    {
+      "name": "土壤破碎机",
+      "model": "PS-150",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "30",
+      "capacity": "15～25m³/h",
+      "use": "异位修复土壤破碎"
+    },
+    {
+      "name": "混药搅拌罐",
+      "model": "JB-3000",
+      "qty": 2,
+      "scale": "fixed",
+      "power": "11",
+      "capacity": "3m³",
+      "use": "修复药剂配制"
+    },
+    {
+      "name": "高压旋喷机",
+      "model": "XPL-30",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "45",
+      "capacity": "成孔深度30m",
+      "use": "地下水阻隔帷幕施工"
+    },
+    {
+      "name": "反铲装载机",
+      "model": "WZ30-25",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "75",
+      "capacity": "斗容1.0m³",
+      "use": "场内装卸及场地整理"
+    },
+    {
+      "name": "雾炮机",
+      "model": "WP-60",
+      "qty": 2,
+      "scale": "fixed",
+      "power": "15",
+      "capacity": "射程60m",
+      "use": "清挖及转运扬尘控制"
+    },
+    {
+      "name": "移动式发电机",
+      "model": "300kW",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "300",
+      "capacity": "300kW",
+      "use": "修复区应急及备用电源"
+    },
+    {
+      "name": "潜水排污泵",
+      "model": "WQ80-20-7.5",
+      "qty": 4,
+      "scale": "fixed",
+      "power": "7.5",
+      "capacity": "20m³/h",
+      "use": "基坑及渗滤液收集池排水"
+    },
+    {
+      "name": "螺旋输送机",
+      "model": "LS-200",
+      "qty": 1,
+      "scale": "fixed",
+      "power": "5.5",
+      "capacity": "10m³/h",
+      "use": "药剂及污泥输送"
     }
   ],
   "env_instruments": [
@@ -858,6 +984,90 @@
       "qty": 2,
       "hours": "60",
       "use": "池体混凝土强度检测"
+    },
+    {
+      "name": "便携式VOCs检测仪",
+      "model": "PGM-7340",
+      "qty": 2,
+      "hours": "—",
+      "use": "清挖及修复区挥发性有机物检测"
+    },
+    {
+      "name": "便携式气相色谱仪",
+      "model": "GC-2000",
+      "qty": 1,
+      "hours": "—",
+      "use": "污染因子定性定量复核"
+    },
+    {
+      "name": "土壤重金属检测仪",
+      "model": "XRF-8000",
+      "qty": 1,
+      "hours": "—",
+      "use": "土壤重金属快速筛查"
+    },
+    {
+      "name": "土壤含水率测定仪",
+      "model": "TDR-300",
+      "qty": 2,
+      "hours": "—",
+      "use": "土壤含水率及压实检测"
+    },
+    {
+      "name": "地下水采样泵",
+      "model": "QW-12",
+      "qty": 2,
+      "hours": "—",
+      "use": "监测井地下水采样"
+    },
+    {
+      "name": "自动水位计",
+      "model": "SWJ-1",
+      "qty": 4,
+      "hours": "—",
+      "use": "地下水水位动态监测"
+    },
+    {
+      "name": "电磁流量计",
+      "model": "LDB-100",
+      "qty": 2,
+      "hours": "—",
+      "use": "污水处理站进出水流量计量"
+    },
+    {
+      "name": "液位计",
+      "model": "UHZ-50",
+      "qty": 2,
+      "hours": "—",
+      "use": "水池及罐体液位监测"
+    },
+    {
+      "name": "pH在线监测仪",
+      "model": "PH-300",
+      "qty": 2,
+      "hours": "—",
+      "use": "渗滤液及出水pH在线监测"
+    },
+    {
+      "name": "COD在线监测仪",
+      "model": "COD-900",
+      "qty": 1,
+      "hours": "—",
+      "use": "污水处理出水COD在线监测"
+    },
+    {
+      "name": "粉尘在线监测仪",
+      "model": "PM-100",
+      "qty": 2,
+      "hours": "—",
+      "use": "施工区扬尘在线监测"
+    },
+    {
+      "name": "噪音计",
+      "model": "AWA5636",
+      "qty": 2,
+      "hours": "—",
+      "use": "施工噪声监测"
     }
   ],
   "env_labor_stages": [
@@ -1008,6 +1218,105 @@
         3,
         4,
         4,
+        4,
+        2
+      ]
+    },
+    {
+      "trade": "架子工",
+      "counts": [
+        2,
+        4,
+        4,
+        6,
+        8,
+        2
+      ]
+    },
+    {
+      "trade": "防水工",
+      "counts": [
+        0,
+        0,
+        0,
+        4,
+        12,
+        2
+      ]
+    },
+    {
+      "trade": "设备安装工",
+      "counts": [
+        0,
+        0,
+        0,
+        6,
+        20,
+        4
+      ]
+    },
+    {
+      "trade": "电焊工",
+      "counts": [
+        0,
+        2,
+        4,
+        6,
+        10,
+        2
+      ]
+    },
+    {
+      "trade": "测量工",
+      "counts": [
+        2,
+        2,
+        3,
+        3,
+        2,
+        1
+      ]
+    },
+    {
+      "trade": "试验员",
+      "counts": [
+        1,
+        1,
+        2,
+        3,
+        3,
+        1
+      ]
+    },
+    {
+      "trade": "绿化工",
+      "counts": [
+        0,
+        0,
+        0,
+        0,
+        6,
+        6
+      ]
+    },
+    {
+      "trade": "司机",
+      "counts": [
+        2,
+        6,
+        8,
+        6,
+        4,
+        2
+      ]
+    },
+    {
+      "trade": "保洁/后勤",
+      "counts": [
+        2,
+        4,
+        6,
+        6,
         4,
         2
       ]

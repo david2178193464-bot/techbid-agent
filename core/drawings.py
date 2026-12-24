@@ -407,12 +407,13 @@ def ai_summarize(analysis: dict, cfg: dict) -> str:
     notes = (analysis.get("notes_excerpt") or "")[:9000]
     prompt = (
         "以下是工程施工图的图纸目录、自动提取的设计参数和设计说明原文。请从技术标编制（施工组织设计）角度精确提炼图纸要点。\n"
-        "严格按以下五段输出，使用纯文本，不要使用 Markdown 的 #、* 等符号，每段用“一、”“二、”开头，内容要具体、可直接引用；只提取原文明确出现的信息，不得编造数据，原文没有的写“图纸未明确，需会审确认”：\n"
-        "一、图纸概况与专业构成（项目/单体名称、图纸张数、专业构成、设计单位、设计依据）\n"
-        "二、主要设计参数与技术标准（建筑高度/层数/面积、结构形式、抗震设防、混凝土/钢筋等级、基础与桩基、防水等级与做法、保温节能、管材与设备参数等）\n"
-        "三、各专业设计要点与特殊工艺（按建筑/结构/给排水/电气/暖通/总图/工艺实际专业分条；专门列出装配式、阻尼器、地暖、太阳能/热泵、抗震支架、人防、海绵城市、幕墙等特殊做法及关键参数）\n"
-        "四、危大工程与超危大工程提示（根据图纸中基坑深度、层高/跨度、幕墙高度、起重吊装、脚手架、顶管/暗挖等信息，列出可能的危大/超危大项目及判定依据）\n"
-        "五、图纸会审重点与施工组织建议（重点难点、质量控制点、需进一步核实的尺寸/做法）\n\n"
+        "严格按以下六段输出，使用纯文本，不要使用 Markdown 的 #、* 等符号，每段用“一、”“二、”开头，内容要具体、可直接引用；只提取原文明确出现的信息，不得编造数据，原文没有的写“图纸未明确，需会审确认”：\n"
+        "一、总概况（先用150～250字概括：本套图纸包含几个文件/几张图、涵盖哪些专业、项目/单体基本情况、主要结构形式与规模、最值得注意的2～3个设计特点或风险）\n"
+        "二、图纸概况与专业构成（项目/单体名称、图纸张数、专业构成、设计单位、设计依据）\n"
+        "三、主要设计参数与技术标准（建筑高度/层数/面积、结构形式、抗震设防、混凝土/钢筋等级、基础与桩基、防水等级与做法、保温节能、管材与设备参数等）\n"
+        "四、各专业设计要点与特殊工艺（按建筑/结构/给排水/电气/暖通/总图/工艺实际专业分条；专门列出装配式、阻尼器、地暖、太阳能/热泵、抗震支架、人防、海绵城市、幕墙等特殊做法及关键参数）\n"
+        "五、危大工程与超危大工程提示（根据图纸中基坑深度、层高/跨度、幕墙高度、起重吊装、脚手架、顶管/暗挖等信息，列出可能的危大/超危大项目及判定依据）\n"
+        "六、图纸会审重点与施工组织建议（重点难点、质量控制点、需进一步核实的尺寸/做法）\n\n"
         f"【图纸文件】{'、'.join(str(f.get('name', '')) for f in analysis.get('files', [])[:6])}\n"
         f"【图纸目录】\n{sh_txt}\n\n【自动提取的参数】\n{params_txt or '无'}\n\n【设计说明原文（节选）】\n{notes or '无'}"
     )
@@ -694,3 +695,62 @@ def analyze_dxf(filename: str, data: bytes, rel_path: str = "") -> dict:
     an = analyze_text_dump(filename, txt, rel_path or filename)
     an["summary"] = "DXF 图纸；" + an["summary"]
     return an
+
+
+# --------------------------------------------------------------------------- #
+# v1.16 图纸总概况（确定性生成，供页面/AI提炼前后展示）
+# --------------------------------------------------------------------------- #
+def build_overview(analysis: dict) -> str:
+    """根据图纸文件、图签、参数与AI摘要，生成面向技术标编写的“总概况”。"""
+    an = analysis or {}
+    files = an.get("files") or []
+    sheets = an.get("sheets") or []
+    fcount = len(files)
+    scount = len(sheets)
+    if not fcount and not scount and not an.get("params") and not an.get("ai_summary"):
+        return ""
+    discs = []
+    for s in sheets:
+        d = str(s.get("discipline") or "").strip()
+        if d and d != "其他" and d not in discs:
+            discs.append(d)
+    if not discs:
+        for f in files:
+            d = str(f.get("discipline") or "").strip()
+            if d and d not in discs:
+                discs.append(d)
+    parts = []
+    head = f"本套图纸共解析 {max(fcount, 0)} 个文件、{max(scount, 0)} 张图纸"
+    if discs:
+        head += "，涵盖" + "、".join(discs[:8]) + "等专业"
+    parts.append(head + "。")
+    params = an.get("params") or []
+    pick_keys = ("结构体系", "结构形式", "建筑高度", "层数", "建筑面积", "建筑面积", "抗震设防",
+                 "基础", "桩基", "混凝土强度", "钢筋级别", "防水等级", "防水做法", "保温", "节能", "装配式", "管材")
+    picked, seen = [], set()
+    for p in params:
+        k = str(p.get("k") or "")
+        v = str(p.get("v") or "")
+        if not k or not v or k in seen:
+            continue
+        if any(x in k + v for x in pick_keys) or len(picked) < 3:
+            picked.append(f"{k}：{v}")
+            seen.add(k)
+        if len(picked) >= 7:
+            break
+    if picked:
+        parts.append("主要设计参数为：" + "；".join(picked) + "。")
+    ai = str(an.get("ai_summary") or "").strip()
+    if ai:
+        # 摘取 AI 摘要里“总概况”段（若无可取第一段前160字）
+        m = re.search(r"(?:一、|1[.、])\s*总概况[：:]?\s*(.{20,260}?)(?:\n\s*(?:二、|2[.、])|$)", ai, flags=re.S)
+        if m:
+            parts.append("AI提炼总概况：" + re.sub(r"\s+", "", m.group(1))[:220] + "。")
+        else:
+            first = re.split(r"\n+", ai)[0].strip()
+            if first and len(first) > 12:
+                parts.append("AI提炼要点：" + first[:180] + "。")
+    elif an.get("keywords"):
+        parts.append("图纸文字中反复出现的关键词包括：" + "、".join(an.get("keywords")[:10]) + "，可作为施工方案与材料选型的重点。")
+    parts.append("施工组织设计应以以上参数为准，图纸未明确的尺寸、标高及节点做法在图纸会审中核实确认。")
+    return "".join(parts)

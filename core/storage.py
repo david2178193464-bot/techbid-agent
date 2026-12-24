@@ -203,7 +203,8 @@ def clear_workspace_data(namespace: str) -> int:
     safe_ns = "".join(c for c in str(namespace or "") if c.isalnum() or c in "-_")
     if not safe_ns:
         return 0
-    prefixes = (f"sections_{safe_ns}__", f"final_sections_{safe_ns}__", f"drawings_{safe_ns}__", f"directions_{safe_ns}__")
+    prefixes = (f"sections_{safe_ns}__", f"final_sections_{safe_ns}__", f"drawings_{safe_ns}__", f"directions_{safe_ns}__",
+                f"outline_{safe_ns}__", f"tables_{safe_ns}__", f"plandrawing_{safe_ns}__", f"hazards_ai_{safe_ns}__")
     n = 0
     with _LOCK:
         try:
@@ -336,6 +337,78 @@ def save_directions(pid: str, data: dict) -> bool:
 
 def clear_directions(pid: str) -> bool:
     path = _path(_directions_file(pid))
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+        return True
+    except OSError:
+        return False
+
+# --------------------------------------------------------------------------- #
+# v1.16：可编辑目录 / 资源表自定义 / 施工平面图解读 / 危大AI复核结果
+# --------------------------------------------------------------------------- #
+def load_outline(pid: str):
+    data = load_json(f"outline_{pid}.json", None)
+    return data if isinstance(data, list) and data else None
+
+
+def save_outline(pid: str, outline: list) -> bool:
+    with _LOCK:
+        return save_json(f"outline_{pid}.json", outline or [])
+
+
+def clear_outline(pid: str) -> bool:
+    return _remove_file(f"outline_{pid}.json")
+
+
+def load_tables(pid: str) -> dict:
+    data = load_json(f"tables_{pid}.json", {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_tables(pid: str, tables: dict) -> bool:
+    with _LOCK:
+        return save_json(f"tables_{pid}.json", tables or {})
+
+
+def clear_tables(pid: str) -> bool:
+    return _remove_file(f"tables_{pid}.json")
+
+
+def load_plan_drawing(pid: str):
+    data = load_json(f"plandrawing_{pid}.json", None)
+    return data if isinstance(data, dict) and data else None
+
+
+def save_plan_drawing(pid: str, data: dict) -> bool:
+    with _LOCK:
+        d = dict(data or {})
+        d["updated"] = int(time.time())
+        return save_json(f"plandrawing_{pid}.json", d)
+
+
+def clear_plan_drawing(pid: str) -> bool:
+    return _remove_file(f"plandrawing_{pid}.json")
+
+
+def load_hazards_ai(pid: str):
+    data = load_json(f"hazards_ai_{pid}.json", None)
+    return data if isinstance(data, dict) and data.get("hazards") else None
+
+
+def save_hazards_ai(pid: str, data: dict) -> bool:
+    with _LOCK:
+        d = dict(data or {})
+        d["updated"] = int(time.time())
+        return save_json(f"hazards_ai_{pid}.json", d)
+
+
+def clear_hazards_ai(pid: str) -> bool:
+    return _remove_file(f"hazards_ai_{pid}.json")
+
+
+def _remove_file(name: str) -> bool:
+    path = _path(name)
     try:
         if os.path.exists(path):
             os.remove(path)

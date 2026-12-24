@@ -9,8 +9,11 @@ p = kb.get_project('jrxy')
 b = boq.normalize_view(p['boq'], p)
 assert b['project_type'] == 'building'
 names = [u['name'] for u in b['units']]
-assert names == ['215#学生宿舍', '216#学生宿舍', '景观', '外网工程', '其他'], names
+# v1.16：景观/外网工程按 GB50300 归入“室外工程”单位工程，不再作为独立单位工程；非单体项归入“其他”
+assert names == ['215#学生宿舍', '216#学生宿舍', '其他', '室外工程'], names
 assert b['units'][0]['items'] == 723 and b['units'][1]['items'] == 723
+_outdoor = next(u for u in b['units'] if u['name'] == '室外工程')
+assert set(d['name'] for d in _outdoor['divisions']) >= {'室外设施', '室外环境'}, _outdoor['divisions']
 divs = [d['name'] for d in b['units'][0]['divisions']]
 assert divs[:4] == ['地基与基础', '主体结构', '建筑装饰装修', '建筑屋面'], divs
 assert '建筑给水排水及供暖' in divs and '建筑电气' in divs and '通风与空调' in divs

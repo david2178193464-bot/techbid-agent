@@ -530,40 +530,88 @@ def sync_cloud(cfg: dict, timeout: int = 25) -> dict:
 # --------------------------------------------------------------------------- #
 # 检索写作提示词可用的案例要点
 # --------------------------------------------------------------------------- #
-def points_for_section(project_type: str, section_title: str, chapter_title: str = "", limit: int = 6) -> list:
-    """按项目类型 + 章节/小节标题关键词，检索案例库可复用写作要点（自动注入正文提示词）。"""
+_CASE_TERMS = (
+    "施工部署", "施工平面", "平面布置", "工程概况", "施工方法", "主要技术", "技术措施", "施工方案",
+    "质量保证", "质量控制", "质量通病", "质量验收", "安全生产", "文明施工", "绿色施工", "施工进度",
+    "进度计划", "工期保证", "资源配置", "施工机械", "机械设备", "试验检测", "仪器设备", "劳动力",
+    "危大工程", "超危大", "专项方案", "特殊工艺", "非常规", "装配式", "防水", "钢结构", "幕墙",
+    "给排水", "暖通", "通风", "电气", "电梯", "节能", "季节性施工", "雨季施工", "应急", "成本",
+    "BIM", "总承包", "工程总承包", "高标准农田", "土地平整", "灌溉", "排水", "田间道路", "修复",
+    "环保", "环境", "市政", "管网", "基坑", "模板", "脚手架", "起重吊装", "拆除", "暗挖", "顶管",
+    "编制依据", "组织机构", "岗位职责", "管理制度", "成品保护", "测量", "桩基", "基础",
+)
+
+
+def _case_tokens(text: str) -> list:
+    t = str(text or "")
+    toks = [k for k in _CASE_TERMS if k in t]
+    for seg in re.split(r"[\s、，,。；;（）()/与及和]+", t):
+        s = seg.strip()
+        for w in ("施工", "工程", "主要", "技术", "措施", "方案", "保证", "管理", "质量", "安全", "的", "及", "和"):
+            s = s.replace(w, "")
+        if 2 <= len(s) <= 8 and s not in toks:
+            toks.append(s)
+    return toks or [t.strip()[:4]]
+
+
+def _rank_case_points(project_type: str, section_title: str, chapter_title: str = ""):
+    """返回按相关度排序的候选 [(score, kind, case_title, text, idx)]；kind=point|highlight。"""
     try:
         cases = list_cases(include_deleted=False)
     except Exception:
         return []
     text = f"{chapter_title} {section_title}"
+    tokens = _case_tokens(text)
     ptype = project_type or "other"
     scored = []
     for c in cases:
         cp = c.get("project_type") or "other"
-        # 同类型优先；通用/其他类型也可参与但权重略低
         base = 2 if cp == ptype else (1 if cp in ("other", "") else 0)
         if base == 0 and ptype != "other":
-            # 房建与 EPC 可互通；其余不强行匹配，避免跨专业误导
             if {cp, ptype} <= {"building", "epc"}:
                 base = 1
             else:
                 continue
         digest = c.get("digest") or {}
+        meta_txt = " ".join([str(c.get("title") or ""), str(c.get("tags") or ""), str(digest.get("summary") or ""),
+                             " ".join(str(t) for t in (c.get("tags_list") or []))])
+        meta_hits = sum(1 for tk in tokens if tk and tk in meta_txt)
         for idx, rp in enumerate(digest.get("reusable_points") or []):
             if not isinstance(rp, dict):
                 continue
             kws = [str(k) for k in (rp.get("keywords") or []) if len(str(k)) >= 2]
             hits = sum(1 for k in kws if k in text)
-            if hits <= 0:
+            if hits <= 0 and meta_hits <= 0:
+                continue
+            # 同类型 + 关键词命中优先；若该案例元信息与章节标题高度匹配，可适度带入其要点
+            if hits <= 0 and meta_hits < 2:
                 continue
             point = str(rp.get("point") or "").strip()
             if not point:
                 continue
-            scored.append((base + hits, hits, idx, c.get("title", ""), point))
-    scored.sort(key=lambda x: (-x[0], -x[1], -x[2]))
+            score = base * 2 + hits * 4 + meta_hits + (1 if cp == ptype else 0)
+            scored.append((score, 0, "point", c.get("title", ""), point, idx))
+        # 高分写法 highlights 作为补充经验（仅当标题有匹配词且案例同类型/元信息匹配）
+        if meta_hits > 0 or any(k in text for k in _CASE_TERMS):
+            for hi, h in enumerate(digest.get("highlights") or []):
+                hs = str(h or "").strip()
+                if not hs:
+                    continue
+                hhits = sum(1 for tk in tokens if tk and (tk in hs or tk in meta_txt))
+                if hhits <= 0:
+                    continue
+                score = base * 2 + hhits * 2 + meta_hits
+                if score > 2:
+                    scored.append((score, 1, "highlight", c.get("title", ""), hs, hi))
+    scored.sort(key=lambda x: (-x[0], x[1], x[5]))
+    return scored
+
+
+def points_for_section(project_type: str, section_title: str, chapter_title: str = "", limit: int = 6) -> list:
+    """按项目类型 + 章节/小节标题关键词，检索案例库可复用写作要点（自动注入正文提示词）。"""
+    scored = [x for x in _rank_case_points(project_type, section_title, chapter_title) if x[2] == "point"]
     out, seen = [], set()
-    for _score, _hits, _idx, ctitle, point in scored:
+    for _sc, _kindorder, _kind, ctitle, point, _idx in scored:
         key = point[:60]
         if key in seen:
             continue
@@ -572,6 +620,28 @@ def points_for_section(project_type: str, section_title: str, chapter_title: str
         if len(out) >= limit:
             break
     return out
+
+
+def context_for_section(project_type: str, section_title: str, chapter_title: str = "", limit: int = 6) -> str:
+    """比 points_for_section 更完整的经验上下文：可复用要点 + 高分写法亮点（供正文提示词注入）。"""
+    ranked = _rank_case_points(project_type, section_title, chapter_title)
+    out, seen, n_point = [], set(), 0
+    for _sc, _ko, kind, ctitle, text, _idx in ranked:
+        key = re.sub(r"\s+", "", text)[:48]
+        if key in seen:
+            continue
+        seen.add(key)
+        if kind == "highlight":
+            # 高亮最多取 2 条，避免喧宾夺主
+            if sum(1 for x in out if "高分写法" in x) >= 2:
+                continue
+            out.append(f"- 【高分写法】{text}（参考《{ctitle[:20]}》）")
+        else:
+            out.append(f"- 【可复用要点】{text}（参考《{ctitle[:20]}》）")
+            n_point += 1
+        if len(out) >= limit:
+            break
+    return "\n".join(out)
 
 
 def points_for_chapter(project_type: str, chapter_title: str, limit: int = 5) -> list:

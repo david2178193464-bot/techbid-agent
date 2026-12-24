@@ -173,7 +173,8 @@ print("[6] writing style temperature mapping OK")
 from streamlit.testing.v1 import AppTest
 at = AppTest.from_file(os.path.join(ROOT, "app.py"), default_timeout=90).run()
 assert not at.exception, [str(e.value)[:400] for e in at.exception]
-assert len(at.tabs) >= 9 and len(at.dataframe) >= 60
+# v1.16 起资源表与目录表使用 data_editor（AppTest 计入 dataframe），按表格类控件总数校验体量
+assert len(at.tabs) >= 10 and (len(at.dataframe) + len(at.data_editor)) >= 55
 radios = {r.label: r for r in at.radio}
 assert "选择章节" in radios and "写作风格" in radios
 assert radios["写作风格"].options == ["稳重严谨（推荐）", "均衡自然", "灵活发散"]

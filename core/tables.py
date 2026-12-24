@@ -55,6 +55,76 @@ def _extra_mech(ptype: str, project: dict) -> list:
     return base
 
 
+# v1.16：房建/EPC 项目扩展机械设备、检测仪器、劳动力工种，资源表内容更充实（支撑多页篇幅）
+_EXTRA_BUILDING_MECH = [
+    {"name": "旋挖钻机", "model": "SR220", "qty": 1, "power": "154", "capacity": "最大成孔直径2m，深度60m", "use": "桩基成孔"},
+    {"name": "静压桩机", "model": "ZYJ680B", "qty": 1, "power": "120", "capacity": "压桩力6800kN", "use": "预制管桩/方桩施工"},
+    {"name": "塔式布料机", "model": "HG15", "qty": 1, "power": "15", "capacity": "布料半径15m", "use": "主体结构混凝土布料"},
+    {"name": "车载式混凝土泵", "model": "HBC80", "qty": 1, "power": "132", "capacity": "输送量80m³/h", "use": "主体及基础混凝土泵送"},
+    {"name": "数控钢筋弯箍机", "model": "GWK-12", "qty": 1, "power": "22", "capacity": "加工钢筋φ4～12mm", "use": "箍筋加工"},
+    {"name": "钢筋锯切套丝生产线", "model": "GSJ-40", "qty": 1, "power": "30", "capacity": "加工钢筋φ16～40mm", "use": "直螺纹钢筋加工"},
+    {"name": "砂浆搅拌机", "model": "UJZ-200", "qty": 2, "power": "3", "capacity": "200L", "use": "砌筑及抹灰砂浆搅拌"},
+    {"name": "灰浆输送泵", "model": "UBJ1.8", "qty": 2, "power": "4", "capacity": "1.8m³/h", "use": "砂浆水平及垂直输送"},
+    {"name": "混凝土切缝机", "model": "HQL-500", "qty": 2, "power": "7.5", "capacity": "切深180mm", "use": "楼地面及道路切缝"},
+    {"name": "地坪研磨机", "model": "HTC-700", "qty": 2, "power": "15", "capacity": "打磨宽度700mm", "use": "地坪及楼地面处理"},
+    {"name": "防水卷材热熔机", "model": "HR-2", "qty": 3, "power": "2.2", "capacity": "热熔宽度2m", "use": "屋面及地下室防水施工"},
+    {"name": "空气压缩机", "model": "W-2.6/5", "qty": 1, "power": "15", "capacity": "排气量2.6m³/min", "use": "涂装、清理及吹扫"},
+    {"name": "高压清洗机", "model": "HD10/25", "qty": 2, "power": "7.5", "capacity": "压力25MPa", "use": "场地、车辆及设备清洗"},
+    {"name": "叉车", "model": "CPCD30", "qty": 1, "power": "36", "capacity": "额定起重量3t", "use": "材料装卸及转运"},
+    {"name": "平板运输车", "model": "12t", "qty": 1, "power": "118", "capacity": "载重12t", "use": "材料及小型设备转运"},
+    {"name": "汽车起重机", "model": "50t", "qty": 1, "power": "—", "capacity": "额定起重量50t", "use": "大型设备及构件吊装"},
+    {"name": "曲臂式高空作业平台", "model": "GTBZ14", "qty": 2, "power": "24", "capacity": "作业高度14m", "use": "装饰及机电安装高处作业"},
+    {"name": "剪叉式高空作业平台", "model": "GTJZ10", "qty": 2, "power": "4", "capacity": "作业高度10m", "use": "室内装饰及机电安装"},
+    {"name": "雾炮机", "model": "WP-60", "qty": 2, "power": "15", "capacity": "射程60m", "use": "现场扬尘治理"},
+    {"name": "移动式照明灯塔", "model": "YDM-4×1000", "qty": 2, "power": "4.0", "capacity": "4×1000W", "use": "夜间及地下室照明"},
+    {"name": "电动试压泵", "model": "4DSY", "qty": 2, "power": "3", "capacity": "压力40MPa", "use": "给排水及消防管道试压"},
+    {"name": "管道套丝机", "model": "Z3T-R4", "qty": 2, "power": "1.5", "capacity": "DN15～DN100", "use": "给排水及消防管道套丝"},
+    {"name": "氩弧焊机", "model": "WS-400", "qty": 2, "power": "15", "capacity": "焊接电流400A", "use": "不锈钢管道及设备焊接"},
+    {"name": "砂轮切割机", "model": "J3G-400", "qty": 3, "power": "2.2", "capacity": "切割φ400mm", "use": "型钢及管道切割"},
+    {"name": "卷扬机", "model": "JM5", "qty": 1, "power": "11", "capacity": "额定拉力50kN", "use": "设备及材料牵引"},
+]
+
+_EXTRA_BUILDING_INSTRUMENTS = [
+    {"name": "电子水准仪", "model": "Trimble DiNi03", "qty": 1, "hours": "80", "use": "沉降观测及高程控制测量"},
+    {"name": "钢筋位置测定仪", "model": "ZBL-R630", "qty": 1, "hours": "120", "use": "钢筋间距及保护层检测"},
+    {"name": "混凝土含气量测定仪", "model": "HC-7L", "qty": 1, "hours": "—", "use": "抗冻混凝土含气量检测"},
+    {"name": "砂浆稠度仪", "model": "SC-145", "qty": 1, "hours": "—", "use": "砌筑及抹灰砂浆稠度检测"},
+    {"name": "混凝土抗压试验机", "model": "TYE-2000", "qty": 1, "hours": "—", "use": "混凝土试块抗压强度检测"},
+    {"name": "砂浆抗压试验机", "model": "TYE-300", "qty": 1, "hours": "—", "use": "砂浆试块抗压强度检测"},
+    {"name": "电子天平", "model": "FA2004（0.1mg）", "qty": 1, "hours": "—", "use": "试验称量"},
+    {"name": "电热鼓风干燥箱", "model": "101-2AB", "qty": 1, "hours": "—", "use": "材料含水率及试验烘干"},
+    {"name": "砂石标准筛", "model": "ZBSX-92A", "qty": 1, "hours": "—", "use": "砂石颗粒级配检测"},
+    {"name": "混凝土养护箱", "model": "YH-40B", "qty": 2, "hours": "—", "use": "混凝土及砂浆试块标准养护"},
+    {"name": "涂层测厚仪", "model": "TT260", "qty": 1, "hours": "—", "use": "钢结构及防腐涂层厚度检测"},
+    {"name": "超声波测厚仪", "model": "TT130", "qty": 1, "hours": "—", "use": "金属管道及构件壁厚检测"},
+    {"name": "垂直检测尺", "model": "2m", "qty": 4, "hours": "—", "use": "墙面垂直度及平整度实测"},
+    {"name": "游标卡尺", "model": "0～150mm（0.02mm）", "qty": 2, "hours": "—", "use": "材料及构件尺寸检测"},
+    {"name": "钳形电流表", "model": "Fluke F319", "qty": 2, "hours": "—", "use": "临时用电电流检测"},
+    {"name": "漏电保护测试仪", "model": "MODEL 5406A", "qty": 1, "hours": "—", "use": "漏电保护器动作特性检测"},
+    {"name": "风速仪", "model": "AR816", "qty": 2, "hours": "—", "use": "通风空调系统风速检测"},
+    {"name": "照度计", "model": "TES-1332A", "qty": 2, "hours": "—", "use": "建筑照明及施工照明检测"},
+]
+
+_EXTRA_BUILDING_LABOR = [
+    ("测量工", [2, 2, 3, 3, 2, 2, 1, 1]),
+    ("桩基工", [0, 18, 4, 0, 0, 0, 0, 0]),
+    ("保温工", [0, 0, 0, 2, 14, 4, 0, 0]),
+    ("门窗/幕墙安装工", [0, 0, 0, 2, 8, 10, 2, 0]),
+    ("油漆涂料工", [0, 0, 0, 2, 16, 8, 0, 0]),
+    ("电梯安装工", [0, 0, 0, 0, 0, 5, 2, 0]),
+    ("弱电/消防安装工", [0, 0, 0, 2, 4, 12, 4, 1]),
+    ("绿化工", [0, 0, 0, 0, 0, 0, 10, 4]),
+    ("铺装工", [0, 0, 0, 0, 0, 0, 12, 3]),
+    ("试验员", [1, 1, 2, 2, 2, 2, 1, 1]),
+]
+
+
+def _is_building_like(project: dict) -> bool:
+    if _is_env(project):
+        return False
+    return _ptype(project) in ("building", "epc", "other", "unknown", "")
+
+
 def mech_table(project: dict) -> dict:
     buildings = int(project.get("buildings") or 1)
     f = _factor(project)
@@ -68,6 +138,8 @@ def mech_table(project: dict) -> dict:
         if pt in ("municipal", "farmland", "power"):
             selected = [r for r in selected if r["name"] not in _BUILDING_ONLY_MECH]
             selected = selected + _extra_mech(pt, project)
+        elif _is_building_like(project):
+            selected = selected + _EXTRA_BUILDING_MECH
         for i, r in enumerate(selected, 1):
             _sc = r.get("scale", "fixed")
             if _sc == "building":
@@ -104,6 +176,8 @@ def instrument_table(project: dict) -> dict:
             elif pt == "power":
                 insts += [{"name": "接地电阻测试仪", "model": "ZC-8", "qty": 3, "hours": "150", "use": "铁塔及变电站接地电阻测试"},
                           {"name": "绝缘电阻测试仪", "model": "ZC-7", "qty": 3, "hours": "150", "use": "电气设备绝缘检测"}]
+        if _is_building_like(project):
+            insts = insts + _EXTRA_BUILDING_INSTRUMENTS
         for i, r in enumerate(insts, 1):
             qty = max(1, int(round(int(r["qty"]) * min(1.6, max(0.8, f)))))
             rows.append([i, r["name"], r["model"], qty, "中国", "2025", r["hours"], r["use"], ""])
@@ -156,7 +230,13 @@ def labor_table(project: dict) -> dict:
     rows = []
     totals = [0] * len(stages)
     peak_all = 0
-    for r in (kb.TEMPLATES["env_labor"] if env else kb.TEMPLATES["labor"]):
+    labor_src = list(kb.TEMPLATES["env_labor"] if env else kb.TEMPLATES["labor"])
+    if _is_building_like(project):
+        existing = {r["trade"] for r in labor_src}
+        for trade, counts in _EXTRA_BUILDING_LABOR:
+            if trade not in existing:
+                labor_src.append({"trade": trade, "counts": counts})
+    for r in labor_src:
         if env or r["trade"] == "管理人员":
             counts = list(r["counts"])
         else:
@@ -175,10 +255,14 @@ def labor_table(project: dict) -> dict:
 def hazard_table(project: dict) -> dict:
     rows = []
     try:
-        from core import analysis as _an
-        hz = _an.detect_hazards(project)
+        from core import hazard_agent as _ha
+        hz = _ha.effective_hazards(project)
     except Exception:
-        hz = []
+        try:
+            from core import analysis as _an
+            hz = _an.detect_hazards(project)
+        except Exception:
+            hz = []
     if hz:
         for i, h in enumerate(hz, 1):
             rows.append([i, h["name"], h["level"], h["part"], h["trigger"], h["control"]])
@@ -287,20 +371,47 @@ def tables_for_unit(title: str) -> list:
     return res
 
 
+def _with_custom(project: dict, key: str, spec: dict) -> dict:
+    """若用户在“资源与进度”中编辑保存了自定义表格，则优先使用自定义行。"""
+    custom = (project.get("custom_tables") or {}).get(key)
+    if not isinstance(custom, dict):
+        return spec
+    rows = custom.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return spec
+    ncol = len(spec.get("columns") or [])
+    clean = []
+    for r in rows:
+        if isinstance(r, (list, tuple)):
+            row = list(r)[:ncol]
+            row += [""] * (ncol - len(row))
+            clean.append(row)
+        elif isinstance(r, dict):
+            clean.append([r.get(c, "") for c in spec["columns"]])
+    if not clean:
+        return spec
+    out = dict(spec)
+    out["rows"] = clean
+    out["customized"] = True
+    return out
+
+
 def get_table(project: dict, key: str) -> dict:
     if key == "mech":
-        return mech_table(project)
-    if key == "instruments":
-        return instrument_table(project)
-    if key == "labor":
-        return labor_table(project)
-    if key == "hazards":
-        return hazard_table(project)
-    if key == "targets":
-        return target_table(project)
-    if key == "schedule":
+        spec = mech_table(project)
+    elif key == "instruments":
+        spec = instrument_table(project)
+    elif key == "labor":
+        spec = labor_table(project)
+    elif key == "hazards":
+        spec = hazard_table(project)
+    elif key == "targets":
+        spec = target_table(project)
+    elif key == "schedule":
         return schedule_data(project)
-    raise KeyError(key)
+    else:
+        raise KeyError(key)
+    return _with_custom(project, key, spec)
 
 
 def gantt_html(project: dict) -> str:
